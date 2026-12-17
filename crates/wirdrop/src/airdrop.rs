@@ -211,7 +211,7 @@ pub async fn receive_as(
     tokio::fs::create_dir_all(&destination).await?;
     let mut options = Options::new(receiver_config(identity, profile, seat), destination);
     options.ids = seat.ids.clone();
-    let (receiver, events) = Receiver::bind(interface.socket_addr(seat.port), identity.tls(), options).await?;
+    let (receiver, events) = Receiver::bind_on(&interface.net, interface.socket_addr(seat.port), identity.tls(), options).await?;
     let canceller = receiver.canceller();
     let addr = receiver.local_addr()?;
     let service = Service {
@@ -221,7 +221,11 @@ pub async fn receive_as(
         addr: interface.addr,
         flags: RECEIVER_FLAGS,
     };
-    let mdns = Mdns::new(interface.index).with_burst(Some(ANNOUNCE)).register(service).await?;
+    let mdns = Mdns::new(interface.index)
+        .with_net(interface.net.clone())
+        .with_burst(Some(ANNOUNCE))
+        .register(service)
+        .await?;
     let task = tokio::spawn(receiver.run());
     tracing::info!("receiving as {} on {addr} (service {})", profile.name, profile.service_id);
     Ok((
@@ -359,21 +363,20 @@ impl Discovery {
         let mut senders = Vec::new();
         for ((identity, profile), account) in accounts.iter().zip(&handles) {
             let config = sender_config(profile, account.clone());
-            senders.push(Arc::new(Sender::with_client_identity(
-                config,
-                identity.is_apple_id().then(|| identity.tls()),
-            )?));
+            senders.push(Arc::new(
+                Sender::with_client_identity(config, identity.is_apple_id().then(|| identity.tls()))?.with_net(interface.net.clone()),
+            ));
         }
         let senders: Arc<[Arc<Sender>]> = senders.into();
         let accounts: Arc<[Account]> = handles.into();
         let seen_so_far = Arc::new(Mutex::new(Seen::default()));
-        let browse = Mdns::new(interface.index).browse().await?;
+        let browse = Mdns::new(interface.index).with_net(interface.net.clone()).browse().await?;
         let (tx, events) = mpsc::channel(32);
         let task = tokio::spawn(browse_loop(
             browse,
             senders.clone(),
             accounts.clone(),
-            interface,
+            interface.clone(),
             seen_so_far.clone(),
             tx.clone(),
         ));
@@ -408,7 +411,7 @@ impl Discovery {
             self.waking.subscribe(),
             self.senders.clone(),
             self.accounts.clone(),
-            self.interface,
+            self.interface.clone(),
             self.seen.clone(),
             self.found.clone(),
         );
@@ -527,7 +530,7 @@ async fn browse_loop(
                     p.abort();
                 }
                 let instance = found.instance.clone();
-                let task = tokio::spawn(probe(senders.clone(), accounts.clone(), interface, found, tx.clone()));
+                let task = tokio::spawn(probe(senders.clone(), accounts.clone(), interface.clone(), found, tx.clone()));
                 probes.insert(instance, task.abort_handle());
             }
             BrowseEvent::Found(_) => {}
@@ -729,7 +732,8 @@ async fn knock_loop(
             k.checked = now;
             busy.insert(*mac);
             let (mac, addr) = (*mac, k.addr);
-            work.spawn(async move { Done::Check(mac, check(addr).await) });
+            let net = interface.net.clone();
+            work.spawn(async move { Done::Check(mac, check(&net, addr).await) });
         }
         if !*waking.borrow() {
             continue;
@@ -756,7 +760,7 @@ async fn knock_loop(
                 );
             }
             busy.insert(peer.mac);
-            let (senders, accounts, mac, attempt) = (senders.clone(), accounts.clone(), peer.mac, *tries);
+            let (senders, accounts, mac, attempt, interface) = (senders.clone(), accounts.clone(), peer.mac, *tries, interface.clone());
             work.spawn(async move {
                 let (mac, answer) = knock(senders, accounts, interface, mac, attempt).await;
                 Done::Knock(mac, answer)
@@ -767,8 +771,8 @@ async fn knock_loop(
 
 /// addr의 받는 기기가 아직 연결을 받는지: TCP 연결만 맺고 바로 닫습니다. 거부되면 그 AirDrop 서버가
 /// 꺼진 것입니다.
-async fn check(addr: SocketAddrV6) -> io::Result<()> {
-    match tokio::time::timeout(CHECK_WAIT, tokio::net::TcpStream::connect(addr)).await {
+async fn check(net: &owly_airdrop::driver::net::Net, addr: SocketAddrV6) -> io::Result<()> {
+    match tokio::time::timeout(CHECK_WAIT, net.tcp_connect(addr)).await {
         Ok(stream) => stream.map(drop),
         Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "no TCP answer")),
     }

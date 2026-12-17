@@ -7,10 +7,17 @@ use owly_awdl::driver::{self, Running};
 use owly_awdl::{MacAddr, PeerInfo};
 use tokio::sync::watch;
 
+use owly_airdrop::driver::net::Net;
+
 use crate::air::UdpAir;
 use crate::config::{Tuning, awdl_config, same_80mhz};
+#[cfg(windows)]
 use crate::netif::{self, WintunNetif};
 use crate::usbfwd::{Usbfwd, UsbfwdOptions};
+
+/// The link's IPv6 MTU (as awdl0's on Windows, where every speed was measured).
+#[cfg(not(windows))]
+const MTU: u32 = 1450;
 
 #[derive(Debug, Clone)]
 pub struct LinkConfig {
@@ -41,16 +48,29 @@ impl LinkConfig {
             tuning: Tuning::usb_adapter(),
             wintun_dll: wintun_dll.into(),
             interface_name: "awdl0".into(),
+            #[cfg(windows)]
             mtu: netif::MTU,
+            #[cfg(not(windows))]
+            mtu: MTU,
         }
+    }
+
+    /// Android and Linux: usbfwd at usbfwd_exe drives the adapter (on Android, with the usbfs fd
+    /// the app put on this process's stdin: see [UsbfwdOptions::fd_on_stdin]), and AirDrop runs on
+    /// a TCP/IP stack in this process, so nothing needs root or a VPN.
+    #[cfg(not(windows))]
+    pub fn usb_in_app(name: impl Into<String>, mac: [u8; 6], usbfwd_exe: impl Into<PathBuf>) -> Self {
+        LinkConfig::usb(name, mac, usbfwd_exe, PathBuf::new())
     }
 }
 
-/// 소켓에서 보는 awdl0.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 소켓에서 보는 awdl0. On Android and Linux, the in-app stack: `net` makes its sockets, and the
+/// index is 0.
+#[derive(Debug, Clone)]
 pub struct Interface {
     pub index: u32,
     pub addr: Ipv6Addr,
+    pub net: Net,
 }
 
 impl Interface {
@@ -68,6 +88,8 @@ pub struct Link {
     resets: watch::Receiver<u64>,
     interface: Interface,
     _timer: TimerPeriod,
+    /// Where nothing resets the link's IPv6 (the in-app stack), keeps [Link::ipv6_resets] open.
+    _resets_tx: Option<watch::Sender<u64>>,
 }
 
 impl Link {
@@ -88,19 +110,33 @@ impl Link {
         }
         // awdl0(Wintun 어댑터)을 만드는 일과 USB 어댑터를 올리는 일은 각각 몇 초씩 걸리고 서로를 기다리지
         // 않으므로 나란히 합니다. awdl0이 실패하면 띄운 usbfwd를 버리고, 그러면 usbfwd도 멈춥니다.
-        let (netif, started) = std::thread::scope(|s| {
-            let usbfwd = s.spawn(|| Usbfwd::start(&usb, cfg.mac, cfg.channel));
-            let netif = WintunNetif::open(&cfg.wintun_dll, &cfg.interface_name, MacAddr(cfg.mac), cfg.mtu);
-            let started = usbfwd.join().unwrap_or_else(|_| Err(io::Error::other("usbfwd's start panicked")));
-            (netif, started)
-        });
-        let netif = netif?;
-        let usbfwd = started?;
-        let interface = Interface {
-            index: netif.index(),
-            addr: netif.addr(),
+        #[cfg(windows)]
+        let (netif, usbfwd, interface, resets, resets_tx) = {
+            let (netif, started) = std::thread::scope(|s| {
+                let usbfwd = s.spawn(|| Usbfwd::start(&usb, cfg.mac, cfg.channel));
+                let netif = WintunNetif::open(&cfg.wintun_dll, &cfg.interface_name, MacAddr(cfg.mac), cfg.mtu);
+                let started = usbfwd.join().unwrap_or_else(|_| Err(io::Error::other("usbfwd's start panicked")));
+                (netif, started)
+            });
+            let netif = netif?;
+            let usbfwd = started?;
+            let interface = Interface {
+                index: netif.index(),
+                addr: netif.addr(),
+                net: Net::Os,
+            };
+            let resets = netif.resets();
+            (netif, usbfwd, interface, resets, None)
         };
-        let resets = netif.resets();
+        // The in-app stack starts at once (call this within the app's tokio runtime, which runs
+        // it: spawn_blocking does); only the adapter takes time.
+        #[cfg(not(windows))]
+        let (netif, usbfwd, interface, resets, resets_tx) = {
+            let usbfwd = Usbfwd::start(&usb, cfg.mac, cfg.channel)?;
+            let (net, addr, netif) = crate::usernet::start(cfg.mac, cfg.mtu);
+            let (resets_tx, resets) = watch::channel(0);
+            (netif, usbfwd, Interface { index: 0, addr, net }, resets, Some(resets_tx))
+        };
         let air = UdpAir::open(
             SocketAddr::from(([127, 0, 0, 1], usb.host_port)),
             SocketAddr::from(([127, 0, 0, 1], usb.radio_port)),
@@ -112,11 +148,7 @@ impl Link {
                 // AWDL 노드는 받은 세그먼트를 모두 호스트 패킷으로, TCP ACK를 모두 프레임으로
                 // 바꿉니다. 평범한 일보다 먼저 하게 해, 바쁜 PC에서도 보내는 쪽 창이 기다리지 않게
                 // 합니다.
-                // SAFETY: 부르는 (드라이버) 스레드 자신의 우선순위.
-                unsafe {
-                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
-                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-                }
+                raise_thread();
                 Ok((air, netif))
             },
             peers_tx,
@@ -138,11 +170,12 @@ impl Link {
             resets,
             interface,
             _timer: timer,
+            _resets_tx: resets_tx,
         })
     }
 
     pub fn interface(&self) -> Interface {
-        self.interface
+        self.interface.clone()
     }
 
     /// awdl0의 IPv6가 리셋되었다가 돌아올 때마다 바뀝니다 (VPN이 켜졌다 꺼질 때 등). 그때 awdl0에서
@@ -183,18 +216,41 @@ impl Drop for Link {
     }
 }
 
+/// AWDL 노드는 받은 세그먼트를 모두 호스트 패킷으로, TCP ACK를 모두 프레임으로 바꿉니다. 평범한 일보다
+/// 먼저 하게 해, 바쁜 기기에서도 보내는 쪽 창이 기다리지 않게 합니다.
+fn raise_thread() {
+    #[cfg(windows)]
+    // SAFETY: 부르는 (드라이버) 스레드 자신의 우선순위.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+    // nice -10 if allowed; ignored if not.
+    #[cfg(not(windows))]
+    // SAFETY: plain calls on the calling thread.
+    unsafe {
+        let _ = libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, -10);
+    }
+}
+
 /// 링크가 도는 동안 타이머 해상도 1 ms: AWDL 슬롯은 16 ms이고 owly의 타이머가 제때 울려야 합니다.
+/// (Linux and Android sleep with µs resolution already.)
+#[cfg_attr(not(windows), allow(dead_code))]
 struct TimerPeriod(bool);
 
 impl TimerPeriod {
     fn new() -> Self {
+        #[cfg(windows)]
         // SAFETY: 짝을 Drop에서 부르는 winmm 호출.
-        TimerPeriod(unsafe { windows_sys::Win32::Media::timeBeginPeriod(1) } == 0)
+        return TimerPeriod(unsafe { windows_sys::Win32::Media::timeBeginPeriod(1) } == 0);
+        #[cfg(not(windows))]
+        TimerPeriod(false)
     }
 }
 
 impl Drop for TimerPeriod {
     fn drop(&mut self) {
+        #[cfg(windows)]
         if self.0 {
             // SAFETY: new의 호출과 짝입니다.
             unsafe { windows_sys::Win32::Media::timeEndPeriod(1) };

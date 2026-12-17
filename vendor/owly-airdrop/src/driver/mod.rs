@@ -3,6 +3,7 @@
 
 #[cfg(feature = "mdns")]
 pub mod mdns;
+pub mod net;
 pub mod receiver;
 pub mod sender;
 pub mod staging;

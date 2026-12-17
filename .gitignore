@@ -11,3 +11,4 @@ validation_record.cms
 *.key
 # 이 PC에서 잰 전송 속도 기준선 (scripts/check-transfer.ps1 -SaveBaseline): PC마다 다릅니다.
 /scripts/transfer-baseline.json
+/vendor/*/target

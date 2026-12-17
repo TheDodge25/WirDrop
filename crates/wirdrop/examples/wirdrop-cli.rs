@@ -1,6 +1,11 @@
 //! wirdrop-cli: wirdrop 라이브러리로 보내고 받습니다. 관리자 권한으로 실행하세요 (Wintun, 방화벽
 //! 규칙).
 //!
+//! Android (and Linux): AirDrop runs on a TCP/IP stack inside the process, so no root, VPN or
+//! firewall rule. An app that holds USB permission puts the adapter's usbfs fd on our stdin and
+//! passes --fd-stdin; usbfwd inherits it. Give --usbfwd, --state and --save, and --accept-all
+//! (stdin is the adapter then, not a terminal).
+//!
 //!     wirdrop-cli receive [--save DIR] [--accept-all]
 //!     wirdrop-cli send FILE... [--to NAME] [--wait SECS]
 //!
@@ -13,8 +18,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
+#[cfg(windows)]
+use wirdrop::FirewallRules;
 use wirdrop::airdrop::{self, Offer, Payload, ReceiverEvent, SendEvent};
-use wirdrop::{Discovered, Discovery, FirewallRules, Identity, Link, LinkConfig, Profile, State};
+use wirdrop::{Discovered, Discovery, Identity, Link, LinkConfig, Profile, State};
 
 struct Args {
     cmd: String,
@@ -30,6 +37,8 @@ struct Args {
     to: Option<String>,
     wait: u64,
     stop_file: Option<PathBuf>,
+    /// usbfwd takes the adapter's usbfs fd from our stdin (Android).
+    fd_stdin: bool,
     tx_ampdu: bool,
     rx_stbc: bool,
     beamformee: bool,
@@ -51,10 +60,10 @@ fn parse() -> io::Result<Args> {
     let mut a = Args {
         cmd: String::new(),
         files: Vec::new(),
-        name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into()),
-        usbfwd: pick(&[beside("usbfwd.exe")]),
+        name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| if cfg!(windows) { "Windows PC" } else { "Android" }.into()),
+        usbfwd: pick(&[beside(if cfg!(windows) { "usbfwd.exe" } else { "usbfwd" })]),
         wintun: pick(&[beside("wintun.dll")]),
-        state: State::default_dir().ok_or_else(|| bad("no LOCALAPPDATA"))?,
+        state: State::default_dir().unwrap_or_default(),
         apple_id: wirdrop::default_apple_id_dir(),
         channel: 149,
         save: std::env::var_os("USERPROFILE")
@@ -64,6 +73,7 @@ fn parse() -> io::Result<Args> {
         to: None,
         wait: 60,
         stop_file: None,
+        fd_stdin: false,
         tx_ampdu: true,
         rx_stbc: false,
         beamformee: false,
@@ -87,6 +97,7 @@ fn parse() -> io::Result<Args> {
             "--to" => a.to = Some(value()?),
             "--wait" => a.wait = value()?.parse().map_err(|_| bad("--wait SECS"))?,
             "--stop-file" => a.stop_file = Some(value()?.into()),
+            "--fd-stdin" => a.fd_stdin = true,
             "--tx-ampdu" => a.tx_ampdu = true,
             "--no-tx-ampdu" => a.tx_ampdu = false,
             "--rx-stbc" => a.rx_stbc = true,
@@ -96,6 +107,15 @@ fn parse() -> io::Result<Args> {
             s if a.cmd.is_empty() => a.cmd = s.to_string(),
             s => a.files.push(s.into()),
         }
+    }
+    if a.state.as_os_str().is_empty() {
+        return Err(bad("give --state DIR (no LOCALAPPDATA here)"));
+    }
+    if a.save.as_os_str().is_empty() {
+        return Err(bad("give --save DIR"));
+    }
+    if a.fd_stdin && !a.accept_all {
+        return Err(bad("--fd-stdin needs --accept-all: stdin is the adapter, not a terminal"));
     }
     match a.cmd.as_str() {
         "receive" => {}
@@ -120,8 +140,13 @@ async fn main() -> io::Result<()> {
     let state = State::open(&args.state)?;
     let identity = Identity::load(args.apple_id.as_deref(), state.dir())?;
     let profile = Profile::new(&args.name, state.service_id()?);
+    #[cfg(windows)]
     let _firewall = FirewallRules::allow_current_exe(airdrop::PORT)?;
+    #[cfg(windows)]
     let mut config = LinkConfig::usb(&args.name, state.awdl_mac()?, &args.usbfwd, &args.wintun);
+    #[cfg(not(windows))]
+    let mut config = LinkConfig::usb_in_app(&args.name, state.awdl_mac()?, &args.usbfwd);
+    config.usbfwd.fd_on_stdin = args.fd_stdin;
     config.channel = args.channel;
     config.tuning.tx_ampdu = args.tx_ampdu;
     config.tuning.rx_stbc = args.rx_stbc;

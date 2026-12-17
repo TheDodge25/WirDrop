@@ -5,13 +5,16 @@
 //! A-MPDU를 재정렬하고, 우리 TCP ACK의 간격을 조절하고, 프레임을 루프백 UDP로 넘깁니다
 //! ([crate::air] 참고). 올리기(펌웨어, 표, 보정)는 1초쯤 걸립니다.
 use std::io::{self, BufRead, BufReader, Read};
+#[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// usbfwd는 무선이 올라와 채널에 있으면 이 줄을 남깁니다.
 const READY: &str = "usbfwd: ch ";
@@ -48,6 +51,9 @@ pub struct UsbfwdOptions {
     pub ready_timeout: Duration,
     /// usbfwd에 더 넘길 환경 변수.
     pub env: Vec<(String, String)>,
+    /// Android: the app put the adapter's usbfs fd on this process's stdin; usbfwd inherits it
+    /// as its own stdin and is told to use fd 0.
+    pub fd_on_stdin: bool,
 }
 
 impl UsbfwdOptions {
@@ -70,6 +76,7 @@ impl UsbfwdOptions {
             host_port: 7771,
             ready_timeout: Duration::from_secs(30),
             env: Vec::new(),
+            fd_on_stdin: false,
         }
     }
 }
@@ -79,6 +86,7 @@ pub struct Usbfwd {
     child: Child,
     stop_file: PathBuf,
     /// 마지막에 선언해, Drop이 usbfwd에 멈추라고 한 뒤에 닫힙니다.
+    #[cfg(windows)]
     _job: Option<KillOnClose>,
 }
 
@@ -99,8 +107,27 @@ impl Usbfwd {
             .arg(&stop_file)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW);
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        if opts.fd_on_stdin {
+            cmd.args(["--fd", "0"]).stdin(Stdio::inherit());
+        }
+        // usbfwd goes when we do, however we go, so it never keeps the adapter from the next run
+        // (on Windows a kill-on-close job does this).
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: prctl only, which is async-signal-safe, in the child before exec.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         let mut set = |k: &str, v: Option<String>| {
             if let Some(v) = v {
                 cmd.env(k, v);
@@ -119,13 +146,19 @@ impl Usbfwd {
             cmd.env(k, v);
         }
         let mut child = cmd.spawn()?;
+        #[cfg(windows)]
         let job = KillOnClose::new(&child)
             .map_err(|e| tracing::warn!("usbfwd may outlive us: no kill-on-close job ({e})"))
             .ok();
         let (ready_tx, ready_rx) = mpsc::channel();
         forward(child.stderr.take().unwrap(), "usbfwd", true, Some(ready_tx));
         forward(child.stdout.take().unwrap(), "usbfwd-out", false, None);
-        let mut usbfwd = Usbfwd { child, stop_file, _job: job };
+        let mut usbfwd = Usbfwd {
+            child,
+            stop_file,
+            #[cfg(windows)]
+            _job: job,
+        };
         let deadline = Instant::now() + opts.ready_timeout;
         loop {
             match ready_rx.recv_timeout(Duration::from_millis(200)) {
@@ -134,9 +167,11 @@ impl Usbfwd {
                     return Ok(usbfwd);
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) | Err(mpsc::RecvTimeoutError::Timeout) if !usbfwd.is_running() => {
-                    return Err(io::Error::other(
-                        "usbfwd exited during bring-up; is the adapter plugged in and bound to WinUSB?",
-                    ));
+                    return Err(io::Error::other(if cfg!(windows) {
+                        "usbfwd exited during bring-up; is the adapter plugged in and bound to WinUSB?"
+                    } else {
+                        "usbfwd exited during bring-up; is the adapter plugged in, and USB access allowed?"
+                    }));
                 }
                 Err(_) if Instant::now() >= deadline => {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "usbfwd did not bring the radio up in time"));
@@ -171,13 +206,16 @@ impl Drop for Usbfwd {
     }
 }
 
+#[cfg(windows)]
 /// 핸들이 닫히면 usbfwd를 끝내는 작업 개체: Usbfwd를 버릴 때, 또는 이 프로세스가 버리지 못하고 죽을
 /// 때(강제 종료 등). 남겨진 usbfwd는 다음 실행이 어댑터를 못 쓰게 막습니다.
 struct KillOnClose(windows_sys::Win32::Foundation::HANDLE);
 
 // SAFETY: 작업 핸들은 어느 스레드에서든 쓰고 닫을 수 있습니다.
+#[cfg(windows)]
 unsafe impl Send for KillOnClose {}
 
+#[cfg(windows)]
 impl KillOnClose {
     fn new(child: &Child) -> io::Result<Self> {
         use windows_sys::Win32::Foundation::CloseHandle;
@@ -209,6 +247,7 @@ impl KillOnClose {
     }
 }
 
+#[cfg(windows)]
 impl Drop for KillOnClose {
     fn drop(&mut self) {
         // SAFETY: 우리 핸들을 한 번 닫습니다.

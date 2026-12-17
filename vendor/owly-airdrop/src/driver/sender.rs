@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime};
 
 use flate2::Compression;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use super::net::{Net, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_rustls::TlsConnector;
@@ -129,6 +129,7 @@ enum UploadError {
 pub struct Sender {
     config: Config,
     connector: TlsConnector,
+    net: Net,
 }
 
 impl Sender {
@@ -143,11 +144,18 @@ impl Sender {
         Ok(Sender {
             config,
             connector: TlsConnector::from(tls::client_config(identity)?),
+            net: Net::Os,
         })
     }
 
+    /// Connects with sockets on `net` instead of the host's.
+    pub fn with_net(mut self, net: Net) -> Self {
+        self.net = net;
+        self
+    }
+
     async fn connect(&self, addr: SocketAddrV6) -> io::Result<TlsStream<TcpStream>> {
-        let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        let stream = timeout(CONNECT_TIMEOUT, self.net.tcp_connect(addr))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no TCP answer"))??;
         stream.set_nodelay(true)?;

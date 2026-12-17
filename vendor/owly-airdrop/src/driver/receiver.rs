@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use super::net::{Net, TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
@@ -235,7 +235,17 @@ impl Receiver {
         identity: &Identity,
         options: Options,
     ) -> io::Result<(Self, mpsc::Receiver<ReceiverEvent>)> {
-        let listener = TcpListener::bind(addr).await?;
+        Self::bind_on(&Net::Os, addr, identity, options).await
+    }
+
+    /// [Receiver::bind] with sockets on `net`.
+    pub async fn bind_on(
+        net: &Net,
+        addr: SocketAddrV6,
+        identity: &Identity,
+        options: Options,
+    ) -> io::Result<(Self, mpsc::Receiver<ReceiverEvent>)> {
+        let listener = net.tcp_bind(addr).await?;
         let acceptor = TlsAcceptor::from(tls::server_config(identity)?);
         let (events, rx) = mpsc::channel(64);
         let config = Arc::new(options.config.clone());
@@ -269,7 +279,7 @@ impl Receiver {
 
     /// Serves until the event receiver is dropped. A failed connection never
     /// stops the server (SEC-8).
-    pub async fn run(self) {
+    pub async fn run(mut self) {
         loop {
             let accepted = tokio::select! {
                 accepted = self.listener.accept() => accepted,

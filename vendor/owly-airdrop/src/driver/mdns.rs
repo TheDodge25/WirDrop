@@ -6,11 +6,10 @@ use std::io;
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::time::Instant;
 
-use socket2::{Domain, Protocol, Socket, Type};
-use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::sleep;
 
+use super::net::{Net, UdpSocket};
 use crate::proto::mdns::{
     self, Announcer, Browser, Burst, MDNS_GROUP, MDNS_PORT, Message, Service,
 };
@@ -20,6 +19,7 @@ use crate::proto::mdns::{
 pub struct Mdns {
     scope_id: u32,
     burst: Option<Burst>,
+    net: Net,
 }
 
 /// A registered service, withdrawn when dropped.
@@ -38,7 +38,14 @@ impl Mdns {
         Mdns {
             scope_id,
             burst: None,
+            net: Net::Os,
         }
+    }
+
+    /// Uses sockets on `net` instead of the host's.
+    pub fn with_net(mut self, net: Net) -> Self {
+        self.net = net;
+        self
     }
 
     /// Repeats the announcement in bursts for as long as the service is
@@ -52,7 +59,7 @@ impl Mdns {
     /// Publishes a receiver's service until the registration is dropped
     /// (MDNS-1).
     pub async fn register(&self, service: Service) -> io::Result<Registration> {
-        let socket = self.socket()?;
+        let socket = self.socket().await?;
         let (stop, stopped) = oneshot::channel::<()>();
         let this = self.clone();
         tokio::spawn(async move { this.respond(socket, service, stopped).await });
@@ -61,7 +68,7 @@ impl Mdns {
 
     /// Browses `_airdrop._tcp` until the browse is dropped (MDNS-6).
     pub async fn browse(&self) -> io::Result<Browse> {
-        let socket = self.socket()?;
+        let socket = self.socket().await?;
         let (events, rx) = mpsc::channel(64);
         let (stop, stopped) = oneshot::channel::<()>();
         let this = self.clone();
@@ -72,19 +79,8 @@ impl Mdns {
         })
     }
 
-    fn socket(&self) -> io::Result<UdpSocket> {
-        let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-        socket.set_only_v6(true)?;
-        socket.set_reuse_address(true)?;
-        #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
-        socket.set_reuse_port(true)?;
-        socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, MDNS_PORT)).into())?;
-        socket.join_multicast_v6(&MDNS_GROUP, self.scope_id)?;
-        socket.set_multicast_if_v6(self.scope_id)?;
-        socket.set_multicast_hops_v6(255)?;
-        socket.set_multicast_loop_v6(false)?;
-        socket.set_nonblocking(true)?;
-        UdpSocket::from_std(socket.into())
+    async fn socket(&self) -> io::Result<UdpSocket> {
+        self.net.multicast_socket(MDNS_PORT, MDNS_GROUP, self.scope_id).await
     }
 
     fn group(&self) -> SocketAddrV6 {
