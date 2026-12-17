@@ -269,7 +269,27 @@ mod imp {
     }
 
     /// Nothing to do on Linux and Android: sleeps already have µs resolution.
-    pub fn process_setup(_highqos: bool) {}
+    /// Exits when the process that started us goes, however it goes (Android kills app processes
+    /// with SIGKILL), so that the adapter is free for the next run. Polls the parent pid rather than
+    /// using PR_SET_PDEATHSIG, which fires when the parent *thread* that spawned us exits.
+    pub fn process_setup(_highqos: bool) {
+        // SAFETY: a plain call.
+        let parent = unsafe { libc::getppid() };
+        let watch = move || {
+            loop {
+                // SAFETY: a plain call.
+                let now = unsafe { libc::getppid() };
+                if now != parent || now == 1 {
+                    eprintln!("usbfwd: parent process {parent} is gone; exiting");
+                    std::process::exit(3);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("parent-watch".into()).spawn(watch) {
+            eprintln!("usbfwd: cannot watch the parent process ({e}); may outlive it");
+        }
+    }
 }
 
 pub use imp::*;

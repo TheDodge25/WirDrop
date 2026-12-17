@@ -113,21 +113,11 @@ impl Usbfwd {
         if opts.fd_on_stdin {
             cmd.args(["--fd", "0"]).stdin(Stdio::inherit());
         }
-        // usbfwd goes when we do, however we go, so it never keeps the adapter from the next run
-        // (on Windows a kill-on-close job does this).
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            use std::os::unix::process::CommandExt;
-            // SAFETY: prctl only, which is async-signal-safe, in the child before exec.
-            unsafe {
-                cmd.pre_exec(|| {
-                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-        }
+        // usbfwd goes when we do, however we go, so it never keeps the adapter from the next run:
+        // on Windows a kill-on-close job does this; elsewhere usbfwd itself watches for its parent
+        // to go. Not PR_SET_PDEATHSIG: that fires when the spawning *thread* exits, and Link::start
+        // runs on a tokio blocking thread that exits after 10 idle seconds, killing a healthy
+        // usbfwd with it.
         let mut set = |k: &str, v: Option<String>| {
             if let Some(v) = v {
                 cmd.env(k, v);
