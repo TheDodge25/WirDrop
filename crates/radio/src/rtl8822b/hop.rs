@@ -85,6 +85,51 @@ pub fn plan(from: &ChannelWrites, to: &ChannelWrites) -> Vec<Write> {
         .collect()
 }
 
+/// Like [plan], but only the end state: each register whose final value differs, written once with
+/// that value, in the order `to` last wrote them. Toggles whose end value doesn't change (the gain
+/// nudge, RF_XTALX2, REG_CCK_CHECK) are dropped. Registers whose bytes overlap are written together
+/// when any of them changes. devourer's 8822B fast retune works this way (RF 0x18 per path) without
+/// losing reception; [plan] keeps the toggles in case the chip needs them.
+pub fn plan_lean(from: &ChannelWrites, to: &ChannelWrites) -> Vec<Write> {
+    let before = from.finals();
+    let after = to.finals();
+    // Keys in the order of their last write in `to`.
+    let mut order: Vec<(u16, u32)> = Vec::new();
+    for w in to.writes.iter().rev() {
+        if !order.contains(&key(w)) {
+            order.push(key(w));
+        }
+    }
+    order.reverse();
+    let span = |k: &(u16, u32)| -> Option<(u32, u32)> {
+        let (_, len) = after.get(k)?;
+        (!is_rf(k.0)).then_some((k.0 as u32, k.0 as u32 + *len as u32))
+    };
+    let mut changed: Vec<bool> = order.iter().map(|k| before.get(k) != after.get(k)).collect();
+    // Overlapping registers go together.
+    for i in 0..order.len() {
+        for j in 0..order.len() {
+            if i != j
+                && changed[j]
+                && let (Some((s, e)), Some((s2, e2))) = (span(&order[i]), span(&order[j]))
+                && s2 < e
+                && s < e2
+            {
+                changed[i] = true;
+            }
+        }
+    }
+    order
+        .iter()
+        .zip(changed)
+        .filter(|(_, c)| *c)
+        .map(|(k, _)| {
+            let (v, len) = after[k];
+            (k.0, v, len)
+        })
+        .collect()
+}
+
 impl Rtl8822b {
     /// Switches to `c` with [Rtl8822b::set_channel] and returns the register writes it made.
     pub fn record_channel(&self, c: Channel) -> io::Result<ChannelWrites> {
@@ -139,6 +184,33 @@ mod tests {
         // 0x808 is unchanged, RF 0x40 is unchanged, RF 0x18 changes, 0xc50 is a toggle.
         assert_eq!(plan(&a, &b), vec![(sipi, (0x18 << 20) | 155, 4), (0xc50, 0x20, 4), (0xc50, 0x22, 4)]);
         assert_eq!(b.rf18(), Some(155));
+    }
+
+    #[test]
+    fn lean_plan_drops_toggles() {
+        let sipi = RF_SIPI[0] as u16;
+        let x = |v: u32| (sipi, (0xb8 << 20) | v, 4);
+        let a = cw(vec![
+            (0x808, 1, 4),
+            (sipi, (0x18 << 20) | 42, 4),
+            x(0),
+            x(1),
+            (0xc50, 0x20, 4),
+            (0xc50, 0x22, 4),
+        ]);
+        let b = cw(vec![
+            (0x808, 1, 4),
+            (sipi, (0x18 << 20) | 155, 4),
+            x(0),
+            x(1),
+            (0xc50, 0x20, 4),
+            (0xc50, 0x22, 4),
+        ]);
+        assert_eq!(plan_lean(&a, &b), vec![(sipi, (0x18 << 20) | 155, 4)]);
+        // A byte inside a changed dword is rewritten after it.
+        let a = cw(vec![(0x808, 0x1111_1111, 4), (0x80a, 0x22, 1)]);
+        let b = cw(vec![(0x808, 0x3333_3333, 4), (0x80a, 0x22, 1)]);
+        assert_eq!(plan_lean(&a, &b), b.writes);
     }
 
     #[test]

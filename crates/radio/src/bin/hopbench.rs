@@ -1,17 +1,21 @@
-//! hopbench: times channel hops on an RTL8822BU over WinUSB. Receive only: nothing is sent.
+//! hopbench: times channel hops on an RTL8822BU. Receive only: nothing is sent.
 //!
-//!     hopbench [--channels 44,149] [--bw 80] [--hops 400] [--dwell-ms 50] [--mode both|full|fast|none]
-//!              [--dump] [--eco] [--no-rx]
+//!     hopbench [--channels 44,149] [--bw 80] [--hops 400] [--dwell-ms 50]
+//!              [--mode all|both|none|full,fast,lean] [--spin] [--dump] [--eco] [--no-rx]
 //!
 //! full: Rtl8822b::set_channel per hop, as WirDrop changes channel today.
-//! fast: only the register writes that differ between the channels (rtl8822b::hop), no reads.
+//! fast: only the register writes that differ between the channels, toggles kept (hop::plan).
+//! lean: only the end state of the registers that change, toggles dropped (hop::plan_lean).
+//! all (the default) runs the three; both is full and fast. --spin busy-waits through each dwell
+//! instead of sleeping, to see what waking from idle costs.
 //!
 //! For each mode it prints p50/p95/max of the hop time, USB control transfers per hop, how many
 //! hops landed (RF 0x18 on path A reads back as the target channel's word, checked after the
 //! timed part), and the frames heard on each channel. A channel that never hears frames while
-//! others do suggests the hop didn't take. --dump prints each fast-hop plan.
+//! others do suggests the hop didn't take. --dump prints each fast and lean plan.
 //!
-//! Before the hops it times single USB control transfers (register reads) and, at 80 MHz, WirDrop's
+//! Before the hops it times single USB control transfers (register reads back to back and after
+//! an idle dwell, and register writes of an unchanged value) and, at 80 MHz, WirDrop's
 //! same-block primary-channel move (Rtl8822b::set_primary, as usbfwd follows a peer within 80 MHz).
 //! Like usbfwd it opts out of Windows power throttling (EcoQoS) and runs at high priority; --eco
 //! skips that, for comparison. --no-rx runs without the receive thread.
@@ -49,8 +53,8 @@ struct Args {
     bw: u16,
     hops: usize,
     dwell: Duration,
-    full: bool,
-    fast: bool,
+    modes: Vec<Mode>,
+    spin: bool,
     dump: bool,
     eco: bool,
     rx: bool,
@@ -64,8 +68,8 @@ fn parse_args() -> io::Result<Args> {
         bw: 80,
         hops: 400,
         dwell: Duration::from_millis(50),
-        full: true,
-        fast: true,
+        modes: vec![Mode::Full, Mode::Fast, Mode::Lean],
+        spin: false,
         dump: false,
         eco: false,
         rx: true,
@@ -83,6 +87,10 @@ fn parse_args() -> io::Result<Args> {
             }
             "--eco" => {
                 a.eco = true;
+                continue;
+            }
+            "--spin" => {
+                a.spin = true;
                 continue;
             }
             "--no-rx" => {
@@ -108,12 +116,19 @@ fn parse_args() -> io::Result<Args> {
             "--hops" => a.hops = v.parse().map_err(|_| bad(format!("bad --hops {v}")))?,
             "--dwell-ms" => a.dwell = Duration::from_millis(v.parse().map_err(|_| bad(format!("bad --dwell-ms {v}")))?),
             "--mode" => {
-                (a.full, a.fast) = match v.as_str() {
-                    "both" => (true, true),
-                    "full" => (true, false),
-                    "fast" => (false, true),
-                    "none" => (false, false),
-                    _ => return Err(bad(format!("bad --mode {v}"))),
+                a.modes = match v.as_str() {
+                    "all" => vec![Mode::Full, Mode::Fast, Mode::Lean],
+                    "both" => vec![Mode::Full, Mode::Fast],
+                    "none" => vec![],
+                    list => list
+                        .split(',')
+                        .map(|m| match m {
+                            "full" => Ok(Mode::Full),
+                            "fast" => Ok(Mode::Fast),
+                            "lean" => Ok(Mode::Lean),
+                            _ => Err(bad(format!("bad --mode {m}"))),
+                        })
+                        .collect::<io::Result<_>>()?,
                 }
             }
             _ => return Err(bad(format!("unknown option {k}"))),
@@ -123,6 +138,35 @@ fn parse_args() -> io::Result<Args> {
         return Err(bad("give two or more 5 GHz channels".into()));
     }
     Ok(a)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Full,
+    Fast,
+    Lean,
+}
+
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Mode::Full => "full",
+            Mode::Fast => "fast",
+            Mode::Lean => "lean",
+        }
+    }
+}
+
+/// Sleeps, or with --spin busy-waits, for `d`.
+fn dwell(d: Duration, spin: bool) {
+    if spin {
+        let end = Instant::now() + d;
+        while Instant::now() < end {
+            std::hint::spin_loop();
+        }
+    } else {
+        std::thread::sleep(d);
+    }
 }
 
 fn env_hex(k: &str) -> Option<u16> {
@@ -236,6 +280,26 @@ fn run() -> io::Result<()> {
             }
             print_times("usb register read", &mut xfer, None);
 
+            // The same read after idling for a dwell, as the first transfer of a hop does.
+            let mut idle = Vec::with_capacity(50);
+            for _ in 0..50 {
+                dwell(args.dwell, args.spin);
+                let t = Instant::now();
+                chip.regs.r32(0x0808)?;
+                idle.push(t.elapsed().as_micros() as u64);
+            }
+            print_times(&format!("usb register read after a {} ms dwell", args.dwell.as_millis()), &mut idle, None);
+
+            // Writes: REG_DATA_SC (0x0483) written back with the value it already holds.
+            let sc = chip.regs.r8(0x0483)?;
+            let mut wr = Vec::with_capacity(200);
+            for _ in 0..200 {
+                let t = Instant::now();
+                chip.regs.w8(0x0483, sc)?;
+                wr.push(t.elapsed().as_micros() as u64);
+            }
+            print_times("usb register write (unchanged value)", &mut wr, None);
+
             // WirDrop's same-block move, between the last channel and its neighbour in the block.
             let home = recs[at].chan;
             if args.bw == 80 {
@@ -251,7 +315,7 @@ fn run() -> io::Result<()> {
                         let t = Instant::now();
                         chip.set_primary(c)?;
                         prim.push(t.elapsed().as_micros() as u64);
-                        std::thread::sleep(Duration::from_millis(5));
+                        dwell(Duration::from_millis(5), args.spin);
                     }
                     let ops = (chip.regs.usb.ops() - ops0) as f64 / 100.0;
                     print_times(
@@ -270,9 +334,12 @@ fn run() -> io::Result<()> {
                 }
             };
 
-            let mut run_mode = |name: &str, fast: bool| -> io::Result<()> {
+            let mut run_mode = |mode: Mode| -> io::Result<()> {
+                let name = mode.name();
+                let fast = mode != Mode::Full;
+                let make = if mode == Mode::Lean { hop::plan_lean } else { hop::plan };
                 let plans: Vec<Vec<Vec<hop::Write>>> = (0..recs.len())
-                    .map(|i| (0..recs.len()).map(|j| hop::plan(&recs[i], &recs[j])).collect())
+                    .map(|i| (0..recs.len()).map(|j| make(&recs[i], &recs[j])).collect())
                     .collect();
                 if fast {
                     for i in 0..recs.len() {
@@ -281,7 +348,7 @@ fn run() -> io::Result<()> {
                                 continue;
                             }
                             println!(
-                                "fast plan {} -> {}: {} writes (set_channel: {})",
+                                "{name} plan {} -> {}: {} writes (set_channel: {})",
                                 recs[i].chan.primary,
                                 recs[j].chan.primary,
                                 plans[i][j].len(),
@@ -322,16 +389,13 @@ fn run() -> io::Result<()> {
                     cur.store(at, Relaxed);
                     let ok = landed(at);
                     hops.push(Hop { us, ops, landed: ok });
-                    std::thread::sleep(args.dwell);
+                    dwell(args.dwell, args.spin);
                 }
                 report(name, &hops, errors, &recs, &heard);
                 Ok(())
             };
-            if args.full {
-                run_mode("full", false)?;
-            }
-            if args.fast {
-                run_mode("fast", true)?;
+            for &m in &args.modes {
+                run_mode(m)?;
             }
             Ok(())
         })();

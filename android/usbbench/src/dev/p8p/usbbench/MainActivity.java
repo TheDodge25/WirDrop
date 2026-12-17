@@ -46,14 +46,16 @@ import java.util.Locale;
 public class MainActivity extends Activity {
     private static final String ACTION_PERMISSION = "dev.p8p.usbbench.USB_PERMISSION";
     private static final int[][] ADAPTERS = {{0x2357, 0x012e}};
-    private static final String DEFAULT_ARGS = "--channels 44,149 --bw 80 --hops 200 --dwell-ms 50 --mode both";
+    private static final String DEFAULT_ARGS = "--channels 44,149 --bw 80 --hops 200 --dwell-ms 50 --mode all --dump";
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private TextView log;
     private ScrollView scroll;
     private EditText args;
     private Button run;
+    private Button runSpin;
     private volatile boolean running;
+    private volatile boolean spin;
 
     private final BroadcastReceiver permission = new BroadcastReceiver() {
         @Override
@@ -81,7 +83,10 @@ public class MainActivity extends Activity {
         args.setTextSize(13);
         run = new Button(this);
         run.setText("Run hop test (receive only)");
-        run.setOnClickListener(v -> begin());
+        run.setOnClickListener(v -> begin(false));
+        runSpin = new Button(this);
+        runSpin.setText("Run again, busy-waiting between hops (--spin)");
+        runSpin.setOnClickListener(v -> begin(true));
         log = new TextView(this);
         log.setTypeface(Typeface.MONOSPACE);
         log.setTextSize(11);
@@ -90,6 +95,7 @@ public class MainActivity extends Activity {
         scroll.addView(log);
         root.addView(args);
         root.addView(run);
+        root.addView(runSpin);
         root.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
         setContentView(root);
         registerReceiver(permission, new IntentFilter(ACTION_PERMISSION), Context.RECEIVER_NOT_EXPORTED);
@@ -114,8 +120,9 @@ public class MainActivity extends Activity {
         return null;
     }
 
-    private void begin() {
+    private void begin(boolean withSpin) {
         if (running) return;
+        spin = withSpin;
         UsbDevice d = find();
         if (d == null) {
             say("No adapter found. Plug it in and try again.");
@@ -149,6 +156,7 @@ public class MainActivity extends Activity {
         List<String> cmd = new ArrayList<>();
         cmd.add(getApplicationInfo().nativeLibraryDir + "/libhopbench.so");
         cmd.addAll(Arrays.asList(args.getText().toString().trim().split("\\s+")));
+        if (spin) cmd.add("--spin");
         cmd.add("--fd");
         cmd.add("0");
         say("$ hopbench " + String.join(" ", cmd.subList(1, cmd.size())));
@@ -176,7 +184,9 @@ public class MainActivity extends Activity {
                     say(line);
                 }
             }
-            say("exit " + p.waitFor() + ". Saved to " + out.getAbsolutePath());
+            String end = "exit " + p.waitFor();
+            w.write(end + "\n");
+            say(end + ". Saved to " + out.getAbsolutePath());
         } catch (Exception e) {
             say("error: " + e);
             if (p != null) p.destroy();
@@ -188,7 +198,10 @@ public class MainActivity extends Activity {
 
     private void setRunning(boolean r) {
         running = r;
-        ui.post(() -> run.setEnabled(!r));
+        ui.post(() -> {
+            run.setEnabled(!r);
+            runSpin.setEnabled(!r);
+        });
     }
 
     private void say(String s) {
