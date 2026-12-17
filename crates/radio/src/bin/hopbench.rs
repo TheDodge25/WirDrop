@@ -1,0 +1,287 @@
+//! hopbench: times channel hops on an RTL8822BU over WinUSB. Receive only: nothing is sent.
+//!
+//!     hopbench [--channels 44,149] [--bw 80] [--hops 400] [--dwell-ms 50] [--mode both|full|fast]
+//!              [--dump]
+//!
+//! full: Rtl8822b::set_channel per hop, as WirDrop changes channel today.
+//! fast: only the register writes that differ between the channels (rtl8822b::hop), no reads.
+//!
+//! For each mode it prints p50/p95/max of the hop time, USB control transfers per hop, how many
+//! hops landed (RF 0x18 on path A reads back as the target channel's word, checked after the
+//! timed part), and the frames heard on each channel. A channel that never hears frames while
+//! others do suggests the hop didn't take. --dump prints each fast-hop plan.
+//!
+//!     USBFWD_VID / USBFWD_PID   adapter (default 2357:012e, TP-Link Archer T3U Nano)
+#![cfg(windows)]
+
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+use wirdrop_radio::rtl8822b::hop::{self, ChannelWrites};
+use wirdrop_radio::rtl8822b::phy::Channel;
+use wirdrop_radio::{Config, Radio, UsbId};
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_target(false)
+        .with_level(false)
+        .without_time()
+        .with_ansi(false)
+        .init();
+    if let Err(e) = run() {
+        eprintln!("hopbench: {e}");
+        std::process::exit(1);
+    }
+}
+
+struct Args {
+    channels: Vec<u8>,
+    bw: u16,
+    hops: usize,
+    dwell: Duration,
+    full: bool,
+    fast: bool,
+    dump: bool,
+}
+
+fn parse_args() -> io::Result<Args> {
+    let bad = |m: String| io::Error::new(io::ErrorKind::InvalidInput, m);
+    let mut a = Args {
+        channels: vec![44, 149],
+        bw: 80,
+        hops: 400,
+        dwell: Duration::from_millis(50),
+        full: true,
+        fast: true,
+        dump: false,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(k) = it.next() {
+        if k == "--dump" {
+            a.dump = true;
+            continue;
+        }
+        let v = it.next().ok_or_else(|| bad(format!("{k} needs a value")))?;
+        match k.as_str() {
+            "--channels" => {
+                a.channels = v
+                    .split(',')
+                    .map(|c| c.trim().parse::<u8>().map_err(|_| bad(format!("bad channel {c}"))))
+                    .collect::<io::Result<_>>()?
+            }
+            "--bw" => a.bw = v.parse().map_err(|_| bad(format!("bad --bw {v}")))?,
+            "--hops" => a.hops = v.parse().map_err(|_| bad(format!("bad --hops {v}")))?,
+            "--dwell-ms" => a.dwell = Duration::from_millis(v.parse().map_err(|_| bad(format!("bad --dwell-ms {v}")))?),
+            "--mode" => {
+                (a.full, a.fast) = match v.as_str() {
+                    "both" => (true, true),
+                    "full" => (true, false),
+                    "fast" => (false, true),
+                    _ => return Err(bad(format!("bad --mode {v}"))),
+                }
+            }
+            _ => return Err(bad(format!("unknown option {k}"))),
+        }
+    }
+    if a.channels.len() < 2 || a.channels.iter().any(|&c| c <= 14) {
+        return Err(bad("give two or more 5 GHz channels".into()));
+    }
+    Ok(a)
+}
+
+fn env_hex(k: &str) -> Option<u16> {
+    let v = std::env::var(k).ok()?;
+    u16::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()
+}
+
+/// One hop's result.
+struct Hop {
+    us: u64,
+    ops: u64,
+    landed: bool,
+}
+
+fn run() -> io::Result<()> {
+    // Sleep in 1 ms steps rather than Windows' default 15.6 ms tick, as usbfwd does.
+    // SAFETY: a plain call.
+    unsafe { windows::Win32::Media::timeBeginPeriod(1) };
+    let args = parse_args()?;
+    let usb = UsbId {
+        vid: env_hex("USBFWD_VID").unwrap_or(UsbId::T3U_NANO.vid),
+        pid: env_hex("USBFWD_PID").unwrap_or(UsbId::T3U_NANO.pid),
+    };
+    let cfg = Config {
+        usb,
+        channel: args.channels[0],
+        bw_mhz: args.bw,
+        ..Config::default()
+    };
+    let radio = Radio::open(cfg)?;
+    let chip = radio.rtw88().ok_or_else(|| io::Error::other("hopbench supports the RTL8822BU only"))?;
+    let chans: Vec<Channel> = args.channels.iter().map(|&c| Channel::new(c, args.bw)).collect();
+    println!(
+        "adapter {} {:04x}:{:04x}, channels {:?} at {} MHz (centres {:?}), {} hops per mode, dwell {} ms",
+        radio.name(),
+        usb.vid,
+        usb.pid,
+        args.channels,
+        args.bw,
+        chans.iter().map(|c| c.center).collect::<Vec<_>>(),
+        args.hops,
+        args.dwell.as_millis()
+    );
+
+    // Frames heard, by the channel we were on when they arrived.
+    let cur = AtomicUsize::new(0);
+    let heard: Vec<AtomicU64> = chans.iter().map(|_| AtomicU64::new(0)).collect();
+    let stop = AtomicBool::new(false);
+
+    std::thread::scope(|s| -> io::Result<()> {
+        s.spawn(|| {
+            let mut rx = match radio.receiver(8) {
+                Ok(rx) => rx,
+                Err(e) => {
+                    eprintln!("receiver: {e}");
+                    return;
+                }
+            };
+            while !stop.load(Relaxed) {
+                let r = rx.next_timeout(Duration::from_millis(100), |buf| {
+                    radio.parse(buf, |f| {
+                        if !f.crc_err && f.data.len() >= 10 {
+                            heard[cur.load(Relaxed)].fetch_add(1, Relaxed);
+                        }
+                    })
+                });
+                if let Err(e) = r {
+                    if !stop.load(Relaxed) {
+                        eprintln!("receive: {e}");
+                    }
+                    return;
+                }
+            }
+        });
+
+        let result = (|| -> io::Result<()> {
+            // Records, one per channel; this also leaves the radio on the last channel.
+            let recs: Vec<ChannelWrites> = chans.iter().map(|&c| chip.record_channel(c)).collect::<io::Result<_>>()?;
+            for r in &recs {
+                println!(
+                    "channel {} (centre {}): set_channel makes {} register writes, RF 0x18 = {:05x}",
+                    r.chan.primary,
+                    r.chan.center,
+                    r.writes.len(),
+                    r.rf18().unwrap_or(0)
+                );
+            }
+            let mut at = recs.len() - 1;
+            cur.store(at, Relaxed);
+
+            let landed = |i: usize| -> bool {
+                match (recs[i].rf18(), chip.regs.rf_read(0, 0x18, 0xfffff)) {
+                    (Some(want), Ok(got)) => want == got,
+                    _ => false,
+                }
+            };
+
+            let mut run_mode = |name: &str, fast: bool| -> io::Result<()> {
+                let plans: Vec<Vec<Vec<hop::Write>>> = (0..recs.len())
+                    .map(|i| (0..recs.len()).map(|j| hop::plan(&recs[i], &recs[j])).collect())
+                    .collect();
+                if fast {
+                    for i in 0..recs.len() {
+                        for j in 0..recs.len() {
+                            if i == j {
+                                continue;
+                            }
+                            println!(
+                                "fast plan {} -> {}: {} writes (set_channel: {})",
+                                recs[i].chan.primary,
+                                recs[j].chan.primary,
+                                plans[i][j].len(),
+                                recs[j].writes.len()
+                            );
+                            if args.dump {
+                                for (a, v, len) in &plans[i][j] {
+                                    println!("    w{} 0x{a:04x} = 0x{v:08x}", len * 8);
+                                }
+                            }
+                        }
+                    }
+                }
+                for h in &heard {
+                    h.store(0, Relaxed);
+                }
+                let mut hops = Vec::with_capacity(args.hops);
+                let mut errors = 0u32;
+                for _ in 0..args.hops {
+                    let to = (at + 1) % recs.len();
+                    let ops0 = chip.regs.usb.ops();
+                    let t = Instant::now();
+                    let r = if fast {
+                        chip.apply_hop(&plans[at][to])
+                    } else {
+                        chip.set_channel(recs[to].chan)
+                    };
+                    let us = t.elapsed().as_micros() as u64;
+                    let ops = chip.regs.usb.ops() - ops0;
+                    if let Err(e) = r {
+                        errors += 1;
+                        if errors <= 3 {
+                            eprintln!("{name} hop to {}: {e}", recs[to].chan.primary);
+                        }
+                        continue;
+                    }
+                    at = to;
+                    cur.store(at, Relaxed);
+                    let ok = landed(at);
+                    hops.push(Hop { us, ops, landed: ok });
+                    std::thread::sleep(args.dwell);
+                }
+                report(name, &hops, errors, &recs, &heard);
+                Ok(())
+            };
+            if args.full {
+                run_mode("full", false)?;
+            }
+            if args.fast {
+                run_mode("fast", true)?;
+            }
+            Ok(())
+        })();
+        stop.store(true, Relaxed);
+        radio.abort_rx();
+        result
+    })?;
+    radio.close();
+    Ok(())
+}
+
+fn report(name: &str, hops: &[Hop], errors: u32, recs: &[ChannelWrites], heard: &[AtomicU64]) {
+    if hops.is_empty() {
+        println!("{name}: no hops completed ({errors} errors)");
+        return;
+    }
+    let mut us: Vec<u64> = hops.iter().map(|h| h.us).collect();
+    us.sort_unstable();
+    let at = |q: usize| us[(us.len() - 1) * q / 100];
+    let ops = hops.iter().map(|h| h.ops).sum::<u64>() as f64 / hops.len() as f64;
+    let landed = hops.iter().filter(|h| h.landed).count();
+    let frames: Vec<String> = recs
+        .iter()
+        .zip(heard)
+        .map(|(r, h)| format!("{}: {}", r.chan.primary, h.load(Relaxed)))
+        .collect();
+    println!(
+        "{name}: {} hops, p50 {:.2} ms, p95 {:.2} ms, max {:.2} ms, mean {:.1} USB transfers per hop, landed {landed}/{}, errors {errors} | frames heard {}",
+        hops.len(),
+        at(50) as f64 / 1000.0,
+        at(95) as f64 / 1000.0,
+        us[us.len() - 1] as f64 / 1000.0,
+        ops,
+        hops.len(),
+        frames.join(", ")
+    );
+}

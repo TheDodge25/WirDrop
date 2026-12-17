@@ -5,6 +5,7 @@ use std::ffi::c_void;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_Interface_List_SizeW, CM_Get_Device_Interface_ListW, CR_SUCCESS,
@@ -62,6 +63,16 @@ pub struct Usb {
     ctrl: Mutex<()>,
     /// 끝나기를 기다리지 않는 벌크 OUT 전송들 ([Usb::bulk_write_queued]). 처음 쓸 때 만듭니다.
     out: Mutex<Option<Writer>>,
+    /// Register-write trace and control-transfer count, for channel-hop planning ([Trace]).
+    trace: Box<Trace>,
+}
+
+/// While `writes` is Some, every [Usb::write] is recorded as (address, value, length); it is None
+/// in normal use. `ops` counts control transfers (reads and writes, quirk writes included).
+#[derive(Default)]
+struct Trace {
+    writes: Mutex<Option<Vec<(u16, u32, usize)>>>,
+    ops: AtomicU64,
 }
 
 // SAFETY: WinUSB 핸들은 어느 스레드에서든 쓸 수 있습니다. 서로 다른 파이프의 호출은 겹쳐도 되고,
@@ -192,6 +203,7 @@ impl Usb {
                 max_packet: 0,
                 ctrl: Mutex::new(()),
                 out: Mutex::new(None),
+                trace: Box::default(),
             };
             let mut desc = USB_INTERFACE_DESCRIPTOR::default();
             WinUsb_QueryInterfaceSettings(winusb, 0, &mut desc).map_err(io::Error::other)?;
@@ -247,6 +259,7 @@ impl Usb {
             Length: buf.len() as u16,
         };
         let mut done = 0u32;
+        self.trace.ops.fetch_add(1, Relaxed);
         for attempt in 0..3 {
             // SAFETY: buf는 동기 전송 동안 유효합니다.
             match unsafe { WinUsb_ControlTransfer(self.winusb, setup, Some(&mut *buf), Some(&mut done), None) } {
@@ -276,11 +289,29 @@ impl Usb {
     }
 
     pub fn write(&self, addr: u16, val: u32, len: usize) -> io::Result<()> {
+        if let Some(t) = self.trace.writes.lock().unwrap().as_mut() {
+            t.push((addr, val, len));
+        }
         let _g = self.ctrl.lock().unwrap();
         let mut b = val.to_le_bytes();
         self.control(WRITE, addr, &mut b[..len])?;
         self.reg_sec(addr, &mut b);
         Ok(())
+    }
+
+    /// Starts recording register writes ([Usb::write]), dropping any earlier record.
+    pub fn trace_start(&self) {
+        *self.trace.writes.lock().unwrap() = Some(Vec::new());
+    }
+
+    /// Stops recording and returns the writes made since [Usb::trace_start].
+    pub fn trace_take(&self) -> Vec<(u16, u32, usize)> {
+        self.trace.writes.lock().unwrap().take().unwrap_or_default()
+    }
+
+    /// Control transfers made so far.
+    pub fn ops(&self) -> u64 {
+        self.trace.ops.load(Relaxed)
     }
 
     /// 24비트 주소의 레지스터 읽기 (rtw89 칩). 8822B의 0x4e0 특이점은 없습니다.
