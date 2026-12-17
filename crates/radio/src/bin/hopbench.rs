@@ -17,7 +17,10 @@
 //! skips that, for comparison. --no-rx runs without the receive thread.
 //!
 //!     USBFWD_VID / USBFWD_PID   adapter (default 2357:012e, TP-Link Archer T3U Nano)
-#![cfg(windows)]
+//!
+//! Linux and Android: the same, over usbfs. On Android, with no root, the device must come from an
+//! app that holds USB permission: `--fd N` (or a bare trailing number, as termux-usb -e passes it)
+//! uses that file descriptor. HOPBENCH_ARGS adds options when the caller can't pass them.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -51,6 +54,7 @@ struct Args {
     dump: bool,
     eco: bool,
     rx: bool,
+    fd: Option<i32>,
 }
 
 fn parse_args() -> io::Result<Args> {
@@ -65,8 +69,12 @@ fn parse_args() -> io::Result<Args> {
         dump: false,
         eco: false,
         rx: true,
+        fd: None,
     };
-    let mut it = std::env::args().skip(1);
+    let extra: Vec<String> = std::env::var("HOPBENCH_ARGS")
+        .map(|v| v.split_whitespace().map(str::to_string).collect())
+        .unwrap_or_default();
+    let mut it = std::env::args().skip(1).chain(extra);
     while let Some(k) = it.next() {
         match k.as_str() {
             "--dump" => {
@@ -81,6 +89,10 @@ fn parse_args() -> io::Result<Args> {
                 a.rx = false;
                 continue;
             }
+            n if n.parse::<i32>().is_ok() => {
+                a.fd = n.parse().ok();
+                continue;
+            }
             _ => {}
         }
         let v = it.next().ok_or_else(|| bad(format!("{k} needs a value")))?;
@@ -91,6 +103,7 @@ fn parse_args() -> io::Result<Args> {
                     .map(|c| c.trim().parse::<u8>().map_err(|_| bad(format!("bad channel {c}"))))
                     .collect::<io::Result<_>>()?
             }
+            "--fd" => a.fd = Some(v.parse().map_err(|_| bad(format!("bad --fd {v}")))?),
             "--bw" => a.bw = v.parse().map_err(|_| bad(format!("bad --bw {v}")))?,
             "--hops" => a.hops = v.parse().map_err(|_| bad(format!("bad --hops {v}")))?,
             "--dwell-ms" => a.dwell = Duration::from_millis(v.parse().map_err(|_| bad(format!("bad --dwell-ms {v}")))?),
@@ -126,11 +139,19 @@ struct Hop {
 
 fn run() -> io::Result<()> {
     // Sleep in 1 ms steps rather than Windows' default 15.6 ms tick, as usbfwd does.
+    #[cfg(windows)]
     // SAFETY: a plain call.
-    unsafe { windows::Win32::Media::timeBeginPeriod(1) };
+    unsafe {
+        windows::Win32::Media::timeBeginPeriod(1)
+    };
     let args = parse_args()?;
+    #[cfg(windows)]
     if !args.eco {
         full_speed();
+    }
+    #[cfg(not(windows))]
+    if let Some(fd) = args.fd {
+        wirdrop_radio::usb::use_fd(fd);
     }
     let usb = UsbId {
         vid: env_hex("USBFWD_VID").unwrap_or(UsbId::T3U_NANO.vid),
@@ -366,6 +387,7 @@ fn print_times(name: &str, us: &mut [u64], ops: Option<f64>) {
 }
 
 /// As usbfwd: out of Windows power throttling (EcoQoS), timer resolution kept, high priority.
+#[cfg(windows)]
 fn full_speed() {
     use windows::Win32::System::Threading::{
         GetCurrentProcess, HIGH_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,

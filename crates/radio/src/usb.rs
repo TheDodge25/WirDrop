@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_Interface_List_SizeW, CM_Get_Device_Interface_ListW, CR_SUCCESS,
@@ -25,26 +25,11 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::core::{GUID, PCWSTR};
 
-/// 레지스터 접근용 Realtek 제조사 요청.
-const REQ: u8 = 0x05;
-const READ: u8 = 0xc0;
-const WRITE: u8 = 0x40;
+pub use crate::usb_common::UsbId;
+use crate::usb_common::{READ, REQ, Trace, WRITE};
 
 /// [Usb::bulk_write_queued]가 동시에 걸어 두는 벌크 OUT 전송 수.
 const OUT_SLOTS: usize = 16;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UsbId {
-    pub vid: u16,
-    pub pid: u16,
-}
-
-impl UsbId {
-    /// TP-Link Archer T3U Nano (RTL8812BU).
-    pub const T3U_NANO: UsbId = UsbId { vid: 0x2357, pid: 0x012e };
-    /// Realtek RTL8912AU의 기본 ID (ipTIME BE6500UA 등).
-    pub const RTL8912AU: UsbId = UsbId { vid: 0x0bda, pid: 0x8912 };
-}
 
 /// 어댑터의 WinUSB 인터페이스.
 pub struct Usb {
@@ -65,14 +50,6 @@ pub struct Usb {
     out: Mutex<Option<Writer>>,
     /// Register-write trace and control-transfer count, for channel-hop planning ([Trace]).
     trace: Box<Trace>,
-}
-
-/// While `writes` is Some, every [Usb::write] is recorded as (address, value, length); it is None
-/// in normal use. `ops` counts control transfers (reads and writes, quirk writes included).
-#[derive(Default)]
-struct Trace {
-    writes: Mutex<Option<Vec<(u16, u32, usize)>>>,
-    ops: AtomicU64,
 }
 
 // SAFETY: WinUSB 핸들은 어느 스레드에서든 쓸 수 있습니다. 서로 다른 파이프의 호출은 겹쳐도 되고,

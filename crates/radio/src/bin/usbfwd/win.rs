@@ -1569,7 +1569,7 @@ fn full_speed() {
     }
 }
 
-fn main() {
+pub fn main() {
     // 드라이버 자신의 진행 줄(올리기, 보정)도 우리 것처럼 stderr로 갑니다.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
