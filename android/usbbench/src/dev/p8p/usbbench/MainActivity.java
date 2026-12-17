@@ -10,12 +10,14 @@ import android.graphics.Typeface;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbDeviceConnection;
 import android.hardware.usb.UsbManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.system.Os;
 import android.system.OsConstants;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -35,12 +37,18 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Runs hopbench (the radio crate's receive-only hop timer) against the USB Wi-Fi adapter.
+ * Test app for WirDrop on Android with a USB Wi-Fi adapter.
+ *
+ * - Hop test: hopbench (the radio crate's receive-only hop timer).
+ * - Receive AirDrop: the whole stack. wirdrop-cli (packaged as libwirdrop.so) runs the AWDL link
+ *   and an AirDrop receiver on a TCP/IP stack inside the process, and starts usbfwd
+ *   (libusbfwd.so), the adapter's driver, which takes the adapter's usbfs fd from its stdin.
+ *   Requests are accepted automatically; files go to Android/data/dev.p8p.usbbench/files/AirDrop/.
  *
  * Android gives an app a usbfs file descriptor for a device once the user allows access. A child
  * process doesn't inherit an app's descriptors (ProcessBuilder closes all but 0-2), so the fd is
- * put on this process's stdin (normally /dev/null) just long enough to start hopbench with stdin
- * inherited, and hopbench is told to use fd 0. Output goes to the screen and to
+ * put on this process's stdin (normally /dev/null) just long enough to start the child with stdin
+ * inherited, and the child is told to use fd 0. Output goes to the screen and to
  * Android/data/dev.p8p.usbbench/files/ for adb pull.
  */
 public class MainActivity extends Activity {
@@ -48,14 +56,18 @@ public class MainActivity extends Activity {
     private static final int[][] ADAPTERS = {{0x2357, 0x012e}};
     private static final String DEFAULT_ARGS = "--channels 44,149 --bw 80 --hops 100 --dwell-ms 50 --mode full,fast,lean,lean+xtal,lean+rxpsel,lean+igi,lean+cck --interleave --dump";
 
+    private enum Job { HOPS, HOPS_SPIN, AIRDROP }
+
     private final Handler ui = new Handler(Looper.getMainLooper());
     private TextView log;
     private ScrollView scroll;
     private EditText args;
     private Button run;
     private Button runSpin;
+    private Button receive;
+    private Button stop;
     private volatile boolean running;
-    private volatile boolean spin;
+    private volatile Job job = Job.HOPS;
 
     private final BroadcastReceiver permission = new BroadcastReceiver() {
         @Override
@@ -78,21 +90,30 @@ public class MainActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         int pad = (int) (12 * getResources().getDisplayMetrics().density);
         root.setPadding(pad, pad * 3, pad, pad);
+        receive = new Button(this);
+        receive.setText("Receive AirDrop (keep this screen open)");
+        receive.setOnClickListener(v -> begin(Job.AIRDROP));
+        stop = new Button(this);
+        stop.setText("Stop receiving");
+        stop.setEnabled(false);
+        stop.setOnClickListener(v -> stopReceiving());
         args = new EditText(this);
         args.setText(DEFAULT_ARGS);
         args.setTextSize(13);
         run = new Button(this);
         run.setText("Run hop test (receive only)");
-        run.setOnClickListener(v -> begin(false));
+        run.setOnClickListener(v -> begin(Job.HOPS));
         runSpin = new Button(this);
         runSpin.setText("Run again, busy-waiting between hops (--spin)");
-        runSpin.setOnClickListener(v -> begin(true));
+        runSpin.setOnClickListener(v -> begin(Job.HOPS_SPIN));
         log = new TextView(this);
         log.setTypeface(Typeface.MONOSPACE);
         log.setTextSize(11);
         log.setTextIsSelectable(true);
         scroll = new ScrollView(this);
         scroll.addView(log);
+        root.addView(receive);
+        root.addView(stop);
         root.addView(args);
         root.addView(run);
         root.addView(runSpin);
@@ -100,12 +121,13 @@ public class MainActivity extends Activity {
         setContentView(root);
         registerReceiver(permission, new IntentFilter(ACTION_PERMISSION), Context.RECEIVER_NOT_EXPORTED);
         UsbDevice d = find();
-        say(d == null ? "Plug in the adapter (USB-C OTG), then tap Run."
+        say(d == null ? "Plug in the adapter (USB-C OTG), then tap a button."
                 : "Adapter found: " + String.format(Locale.ROOT, "%04x:%04x", d.getVendorId(), d.getProductId()));
     }
 
     @Override
     protected void onDestroy() {
+        stopReceiving();
         unregisterReceiver(permission);
         super.onDestroy();
     }
@@ -120,9 +142,23 @@ public class MainActivity extends Activity {
         return null;
     }
 
-    private void begin(boolean withSpin) {
+    private File stopFile() {
+        return new File(getCacheDir(), "airdrop.stop");
+    }
+
+    private void stopReceiving() {
+        if (running && job == Job.AIRDROP) {
+            try {
+                if (stopFile().createNewFile()) say("Stopping...");
+            } catch (Exception e) {
+                say("error: " + e);
+            }
+        }
+    }
+
+    private void begin(Job which) {
         if (running) return;
-        spin = withSpin;
+        job = which;
         UsbDevice d = find();
         if (d == null) {
             say("No adapter found. Plug it in and try again.");
@@ -140,10 +176,31 @@ public class MainActivity extends Activity {
     }
 
     private void start(UsbDevice d) {
-        new Thread(() -> runBench(d), "hopbench").start();
+        new Thread(() -> runJob(d), "job").start();
     }
 
-    private void runBench(UsbDevice d) {
+    private List<String> command() {
+        String lib = getApplicationInfo().nativeLibraryDir;
+        List<String> cmd = new ArrayList<>();
+        if (job == Job.AIRDROP) {
+            File save = new File(getExternalFilesDir(null), "AirDrop");
+            cmd.addAll(Arrays.asList(lib + "/libwirdrop.so", "receive", "--accept-all", "--fd-stdin",
+                    "--usbfwd", lib + "/libusbfwd.so",
+                    "--state", new File(getFilesDir(), "state").getAbsolutePath(),
+                    "--save", save.getAbsolutePath(),
+                    "--name", Build.MODEL,
+                    "--stop-file", stopFile().getAbsolutePath()));
+        } else {
+            cmd.add(lib + "/libhopbench.so");
+            cmd.addAll(Arrays.asList(args.getText().toString().trim().split("\\s+")));
+            if (job == Job.HOPS_SPIN) cmd.add("--spin");
+            cmd.add("--fd");
+            cmd.add("0");
+        }
+        return cmd;
+    }
+
+    private void runJob(UsbDevice d) {
         UsbManager m = getSystemService(UsbManager.class);
         UsbDeviceConnection conn = m.openDevice(d);
         if (conn == null) {
@@ -151,15 +208,15 @@ public class MainActivity extends Activity {
             setRunning(false);
             return;
         }
+        boolean airdrop = job == Job.AIRDROP;
+        if (airdrop) {
+            stopFile().delete();
+            ui.post(() -> getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON));
+        }
         String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
-        File out = new File(getExternalFilesDir(null), "hopbench-" + stamp + ".txt");
-        List<String> cmd = new ArrayList<>();
-        cmd.add(getApplicationInfo().nativeLibraryDir + "/libhopbench.so");
-        cmd.addAll(Arrays.asList(args.getText().toString().trim().split("\\s+")));
-        if (spin) cmd.add("--spin");
-        cmd.add("--fd");
-        cmd.add("0");
-        String cmdLine = "$ hopbench " + String.join(" ", cmd.subList(1, cmd.size()));
+        File out = new File(getExternalFilesDir(null), (airdrop ? "airdrop-" : "hopbench-") + stamp + ".txt");
+        List<String> cmd = command();
+        String cmdLine = "$ " + new File(cmd.get(0)).getName() + " " + String.join(" ", cmd.subList(1, cmd.size()));
         say(cmdLine);
         Process p = null;
         try (ParcelFileDescriptor pfd = ParcelFileDescriptor.fromFd(conn.getFileDescriptor());
@@ -169,15 +226,19 @@ public class MainActivity extends Activity {
             synchronized (MainActivity.class) {
                 Os.dup2(pfd.getFileDescriptor(), 0);
                 try {
-                    p = new ProcessBuilder(cmd)
+                    ProcessBuilder pb = new ProcessBuilder(cmd)
                             .redirectInput(ProcessBuilder.Redirect.INHERIT)
-                            .redirectErrorStream(true)
-                            .start();
+                            .redirectErrorStream(true);
+                    // The engine's stop file and temporary files go in our cache, not /data/local/tmp.
+                    pb.environment().put("TMPDIR", getCacheDir().getAbsolutePath());
+                    pb.environment().put("RUST_LOG", "info");
+                    p = pb.start();
                 } finally {
                     Os.dup2(devnull, 0);
                     Os.close(devnull);
                 }
             }
+            if (airdrop) say("Starting the radio and AirDrop (a few seconds)...");
             try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
                 String line;
                 while ((line = r.readLine()) != null) {
@@ -188,21 +249,25 @@ public class MainActivity extends Activity {
             }
             String end = "exit " + p.waitFor();
             w.write(end + "\n");
-            say(end + ". Saved to " + out.getAbsolutePath());
+            say(end + ". Log saved to " + out.getAbsolutePath());
         } catch (Exception e) {
             say("error: " + e);
             if (p != null) p.destroy();
         } finally {
             conn.close();
+            if (airdrop) ui.post(() -> getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON));
             setRunning(false);
         }
     }
 
     private void setRunning(boolean r) {
         running = r;
+        boolean airdrop = job == Job.AIRDROP;
         ui.post(() -> {
             run.setEnabled(!r);
             runSpin.setEnabled(!r);
+            receive.setEnabled(!r);
+            stop.setEnabled(r && airdrop);
         });
     }
 

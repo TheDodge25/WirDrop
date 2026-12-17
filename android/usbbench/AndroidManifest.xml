@@ -1,10 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- A test app for the radio crate on Android: asks for USB access to the Wi-Fi adapter and runs
-     hopbench (packaged as libhopbench.so) on the usbfs fd it gets. Receive only. -->
+<!-- A test app for WirDrop on Android: asks for USB access to the Wi-Fi adapter and runs, on the
+     usbfs fd it gets, either hopbench (libhopbench.so, receive only) or the AirDrop receiver
+     (libwirdrop.so, which starts the adapter's driver libusbfwd.so). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.p8p.usbbench">
 
     <uses-feature android:name="android.hardware.usb.host" android:required="true" />
+    <!-- Sockets at all, even loopback ones: the receiver and the driver talk over loopback UDP. -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <application
         android:label="P8P USB bench"
