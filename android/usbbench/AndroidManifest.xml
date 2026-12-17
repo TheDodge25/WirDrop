@@ -11,6 +11,7 @@
 
     <application
         android:label="P8P USB bench"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:extractNativeLibs="true"
         android:allowBackup="false">
         <activity

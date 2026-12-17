@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbDeviceConnection;
@@ -17,6 +18,7 @@ import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.system.Os;
 import android.system.OsConstants;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
@@ -89,7 +91,15 @@ public class MainActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         int pad = (int) (12 * getResources().getDisplayMetrics().density);
-        root.setPadding(pad, pad * 3, pad, pad);
+        root.setPadding(pad, pad, pad, pad);
+        // targetSdk 35+ draws edge to edge: keep the buttons clear of the status bar, the camera
+        // cutout and the navigation bar (and the keyboard, while the arguments box is edited).
+        root.setOnApplyWindowInsetsListener((v, in) -> {
+            Insets s = in.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()
+                    | WindowInsets.Type.ime());
+            v.setPadding(pad + s.left, pad + s.top, pad + s.right, pad + s.bottom);
+            return WindowInsets.CONSUMED;
+        });
         receive = new Button(this);
         receive.setText("Receive AirDrop (keep this screen open)");
         receive.setOnClickListener(v -> begin(Job.AIRDROP));
