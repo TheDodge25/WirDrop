@@ -119,8 +119,17 @@ pub struct Usb {
 
 impl Usb {
     /// Whether an adapter with this ID is plugged in (or an fd was given).
+    /// Whether an adapter with this id is there: the given fd's device (by its device descriptor),
+    /// or else one on the USB bus.
     pub fn present(id: UsbId) -> bool {
-        GIVEN_FD.lock().unwrap().is_some() || find(id).is_some()
+        if let Some(fd) = *GIVEN_FD.lock().unwrap() {
+            let mut d = [0u8; 18];
+            // SAFETY: a read into our own buffer from the fd the app gave us, at offset 0, which
+            // leaves the fd's position alone.
+            let n = unsafe { libc::pread(fd, d.as_mut_ptr().cast(), d.len(), 0) };
+            return n == 18 && u16::from_le_bytes([d[8], d[9]]) == id.vid && u16::from_le_bytes([d[10], d[11]]) == id.pid;
+        }
+        find(id).is_some()
     }
 
     pub fn open(id: UsbId) -> io::Result<Usb> {

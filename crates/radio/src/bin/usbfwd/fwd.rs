@@ -60,7 +60,6 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
-use std::os::windows::io::AsRawSocket;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::time::{Duration, Instant};
@@ -69,6 +68,8 @@ use wirdrop_radio::dm::{Dm, rssi_of};
 use wirdrop_radio::radio::{AWDL_BSSID, C2h, RATE_CODES, mac_str, rate_name, rate_streams};
 use wirdrop_radio::rtl8822b::{RXERR_MAC_DROP, RXERR_VHT_OK};
 use wirdrop_radio::{Config, Radio, RxFrame, TxFrame, TxRate, Usb, UsbId, rtl8922a};
+
+use crate::sys::{self, pending, raise_thread, readable, sock_tune, wait};
 
 macro_rules! log {
     ($($t:tt)*) => {{
@@ -147,61 +148,6 @@ fn now_ns() -> i64 {
 
 /// 무선 -> 호스트 데이터그램 하나에 담는 바이트 (UDP 한도 65507 아래).
 const UP_MAX: usize = 60_000;
-
-/// 스레드 사이에 나누는 Win32 자동 리셋 이벤트와, 그것이나 µs 단위 시한 가운데 먼저 오는 것을 기다리는
-/// 고해상도 타이머. Windows 타이머는 0.5 ms 단위로 올림하므로 시한은 늦을 수만 있습니다.
-mod wait {
-    use std::ffi::c_void;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn CreateEventW(attr: *const c_void, manual: i32, initial: i32, name: *const u16) -> isize;
-        fn SetEvent(h: isize) -> i32;
-        fn CreateWaitableTimerExW(attr: *const c_void, name: *const u16, flags: u32, access: u32) -> isize;
-        fn SetWaitableTimer(h: isize, due: *const i64, period: i32, f: *const c_void, arg: *const c_void, resume: i32) -> i32;
-        fn WaitForMultipleObjects(n: u32, h: *const isize, all: i32, ms: u32) -> u32;
-    }
-
-    pub struct Event(isize);
-
-    impl Event {
-        pub fn new() -> Event {
-            // SAFETY: 이름 없는 자동 리셋 이벤트. 프로세스와 함께 닫힙니다.
-            Event(unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) })
-        }
-
-        pub fn set(&self) {
-            // SAFETY: 우리 이벤트.
-            unsafe { SetEvent(self.0) };
-        }
-    }
-
-    /// 이 스레드의 고해상도 타이머.
-    pub struct Timer(isize);
-
-    impl Timer {
-        pub fn new() -> Timer {
-            const HIGH_RESOLUTION: u32 = 2;
-            const ALL_ACCESS: u32 = 0x1f_0003;
-            // SAFETY: 이름 없는 타이머. 프로세스와 함께 닫힙니다.
-            Timer(unsafe { CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), HIGH_RESOLUTION, ALL_ACCESS) })
-        }
-
-        /// ev가 켜지거나 us가 지날 때까지 잠듭니다.
-        pub fn wait(&self, ev: &Event, us: i64) {
-            let due = -(us.max(1) * 10);
-            // SAFETY: 우리 타이머와 이벤트 핸들.
-            unsafe {
-                if self.0 == 0 || SetWaitableTimer(self.0, &due, 0, std::ptr::null(), std::ptr::null(), 0) == 0 {
-                    std::thread::sleep(std::time::Duration::from_micros(us.max(1) as u64));
-                    return;
-                }
-                let h = [ev.0, self.0];
-                WaitForMultipleObjects(2, h.as_ptr(), 0, 1000);
-            }
-        }
-    }
-}
 
 #[derive(Default)]
 struct Stats {
@@ -1464,41 +1410,8 @@ fn parse_mac(s: &str) -> Option<[u8; 6]> {
 }
 
 fn usage() -> io::Error {
-    eprintln!("usage: usbfwd --mac aa:bb:cc:dd:ee:ff [--port 7770] [--peer 127.0.0.1:7771] [--channel 149] [--bw 80] [--stop-file PATH]");
+    eprintln!("usage: usbfwd --mac aa:bb:cc:dd:ee:ff [--port 7770] [--peer 127.0.0.1:7771] [--channel 149] [--bw 80] [--stop-file PATH] [--fd N]");
     io::Error::other("bad arguments")
-}
-
-fn sock_tune(sock: &UdpSocket) {
-    use windows::Win32::Networking::WinSock::{SO_RCVBUF, SO_SNDBUF, SOCKET, SOL_SOCKET, WSAIoctl, setsockopt};
-    let s = SOCKET(sock.as_raw_socket() as usize);
-    let size = (8i32 << 20).to_ne_bytes();
-    // SAFETY: 우리 소켓에 대한 평범한 소켓 옵션.
-    unsafe {
-        let _ = setsockopt(s, SOL_SOCKET, SO_RCVBUF, Some(&size));
-        let _ = setsockopt(s, SOL_SOCKET, SO_SNDBUF, Some(&size));
-        // ICMP 포트 도달 불가 (호스트가 아직 안 들음)가 다음 읽기를 망치면 안 됩니다.
-        const SIO_UDP_CONNRESET: u32 = 0x9800_000c;
-        let off = 0u32;
-        let mut got = 0u32;
-        let _ = WSAIoctl(
-            s,
-            SIO_UDP_CONNRESET,
-            Some(&off as *const u32 as *const _),
-            4,
-            None,
-            0,
-            &mut got,
-            None,
-            None,
-        );
-    }
-}
-
-fn pending(sock: &UdpSocket) -> bool {
-    use windows::Win32::Networking::WinSock::{FIONREAD, SOCKET, ioctlsocket};
-    let mut n = 0u32;
-    // SAFETY: 우리 소켓에 대한 FIONREAD.
-    unsafe { ioctlsocket(SOCKET(sock.as_raw_socket() as usize), FIONREAD, &mut n) == 0 && n > 0 }
 }
 
 /// 호스트 -> 무선 데이터그램의 off에서 시작하는 프레임: (속도, ACK 없음, 프레임, 다음 off).
@@ -1511,61 +1424,6 @@ fn host_record(d: &[u8], off: usize) -> Option<(u8, bool, &[u8], usize)> {
             (len >= 10 && end <= d.len()).then(|| (d[off + 1], d[off + 2] & 1 != 0, &d[off + 6..end], end))
         }
         _ => None,
-    }
-}
-
-/// 받을 데이터그램이 생길 때까지 최대 `ms` 밀리초 기다립니다. 소켓에 받기 시간 제한(SO_RCVTIMEO)을 걸고
-/// 기다리면 Windows는 시간이 다 되는 바로 그때 도착한 데이터그램을 가끔 삼킵니다: 1 ms 제한으로 20만 개 중
-/// 7~159개. 엔진이 보낸 TCP 세그먼트가 그렇게 사라지면 Windows TCP가 재전송하며 혼잡 창을 줄여, PC→iPhone이
-/// 75 MB/s에서 20 MB/s대로 떨어진 채 회복하지 못했습니다 (실험 23).
-fn readable(sock: &UdpSocket, ms: i32) -> bool {
-    use windows::Win32::Networking::WinSock::{POLLRDNORM, SOCKET, WSAPOLLFD, WSAPoll};
-    let mut fd = WSAPOLLFD {
-        fd: SOCKET(sock.as_raw_socket() as usize),
-        events: POLLRDNORM,
-        revents: Default::default(),
-    };
-    // SAFETY: 우리 소켓 하나를 기다립니다.
-    match unsafe { WSAPoll(&mut fd, 1, ms) } {
-        0 => false,
-        n if n > 0 => true,
-        _ => {
-            std::thread::sleep(Duration::from_millis(ms.max(1) as u64));
-            false
-        }
-    }
-}
-
-/// 부르는 스레드를 평범한 일보다 앞에: 무선의 프레임과 거기 실리는 TCP ACK가 1 ms씩 이것을
-/// 기다립니다.
-fn raise_thread() {
-    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
-    // SAFETY: 우리 스레드 자신의 우선순위.
-    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-}
-
-/// 이 프로세스를 Windows의 전력 조절(EcoQoS)에서 뺍니다: 창 없이 도는 우리를 Windows는 뒤쪽 일로 보고
-/// 효율 코어와 낮은 클럭에 둘 수 있는데, 프레임마다 깨어나는 이 스레드들은 그만큼 늦어집니다.
-fn full_speed() {
-    use windows::Win32::System::Threading::{
-        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
-    };
-    let state = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-        StateMask: 0,
-    };
-    // SAFETY: 우리 프로세스의 의사 핸들과 그 크기의 구조체.
-    if let Err(e) = unsafe {
-        SetProcessInformation(
-            GetCurrentProcess(),
-            ProcessPowerThrottling,
-            &state as *const PROCESS_POWER_THROTTLING_STATE as *const _,
-            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-        )
-    } {
-        log!("power throttling: {e}");
     }
 }
 
@@ -1585,18 +1443,7 @@ pub fn main() {
 }
 
 fn run() -> io::Result<()> {
-    // Windows는 타이머 틱 단위(기본 15.6 ms)로 잠듭니다. 올리기와 ACK 간격 조절기는 둘 다 µs 단위로
-    // 기다립니다.
-    // SAFETY: 평범한 호출.
-    unsafe { windows::Win32::Media::timeBeginPeriod(1) };
-    if env_num::<u32>("USBFWD_HIGHQOS").unwrap_or(1) != 0 {
-        full_speed();
-    }
-    {
-        use windows::Win32::System::Threading::{GetCurrentProcess, HIGH_PRIORITY_CLASS, SetPriorityClass};
-        // SAFETY: 우리 프로세스 자신의 우선순위 클래스.
-        let _ = unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) };
-    }
+    sys::process_setup(env_num::<u32>("USBFWD_HIGHQOS").unwrap_or(1) != 0);
     let mut args = std::env::args().skip(1);
     let (mut mac, mut port, mut peer, mut channel, mut bw, mut stop_file) = (None, 7770u16, "127.0.0.1:7771".to_string(), 149u8, 80u16, None);
     while let Some(a) = args.next() {
@@ -1608,6 +1455,9 @@ fn run() -> io::Result<()> {
             "--channel" => channel = v.parse().map_err(|_| usage())?,
             "--bw" => bw = v.parse().map_err(|_| usage())?,
             "--stop-file" => stop_file = Some(std::path::PathBuf::from(v)),
+            // Android: the usbfs fd of the adapter, from the app that holds USB permission.
+            #[cfg(not(windows))]
+            "--fd" => wirdrop_radio::usb::use_fd(v.parse().map_err(|_| usage())?),
             _ => return Err(usage()),
         }
     }

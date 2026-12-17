@@ -1,14 +1,8 @@
-//! usbfwd: the WinUSB radio relay WirDrop's Windows engine talks to (see win.rs). Windows only;
-//! on Linux and Android the radio crate is driven directly (see hopbench).
-#[cfg(windows)]
-mod win;
+//! usbfwd: the radio relay WirDrop's engine talks to (see fwd.rs). On Windows over WinUSB; on Linux
+//! and Android over usbfs (on Android, give the adapter's fd from the app with --fd).
+mod fwd;
+mod sys;
 
 fn main() {
-    #[cfg(windows)]
-    win::main();
-    #[cfg(not(windows))]
-    {
-        eprintln!("usbfwd runs on Windows only");
-        std::process::exit(1);
-    }
+    fwd::main();
 }
