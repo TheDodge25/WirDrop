@@ -172,11 +172,20 @@ impl Rtl8822b {
 
     /// Makes the writes of a [plan], without reading anything back.
     pub fn apply_hop(&self, plan: &[Write]) -> io::Result<()> {
+        self.apply_hop_timed(plan, None)
+    }
+
+    /// [Rtl8822b::apply_hop], pushing each write's time in µs (with its RF settle delay) to `us`.
+    pub fn apply_hop_timed(&self, plan: &[Write], mut us: Option<&mut Vec<u64>>) -> io::Result<()> {
         for &(a, v, len) in plan {
+            let t = std::time::Instant::now();
             self.regs.usb.write(a, v, len)?;
             if is_rf(a) {
                 // As rf_write: give the serial interface time to clock the word out.
                 delay_us(13);
+            }
+            if let Some(us) = us.as_deref_mut() {
+                us.push(t.elapsed().as_micros() as u64);
             }
         }
         Ok(())

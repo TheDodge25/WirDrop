@@ -2,7 +2,7 @@
 //!
 //!     hopbench [--channels 44,149] [--bw 80] [--hops 400] [--dwell-ms 50]
 //!              [--mode all|both|none|full,fast,lean,lean+xtal+igi+rxpsel+cck] [--prewake-ms N]
-//!              [--spin] [--dump] [--eco] [--no-rx]
+//!              [--interleave] [--spin] [--dump] [--eco] [--no-rx]
 //!
 //! full: Rtl8822b::set_channel per hop, as WirDrop changes channel today.
 //! fast: only the register writes that differ between the channels, toggles kept (hop::plan).
@@ -15,8 +15,14 @@
 //!
 //! For each mode it prints p50/p95/max of the hop time, USB control transfers per hop, how many
 //! hops landed (RF 0x18 on path A reads back as the target channel's word, checked after the
-//! timed part), and the frames heard on each channel. A channel that never hears frames while
-//! others do suggests the hop didn't take. --dump prints each fast and lean plan.
+//! timed part), and the frames heard on each channel after its hops, all frames and AWDL frames
+//! (to or from the AWDL BSSID) apart. A channel that never hears frames while others do suggests
+//! the hop didn't take. For fast and lean it also prints the p50 time of each write in the plan.
+//! --dump prints each fast and lean plan. At the end it lists the AWDL senders heard, by channel.
+//!
+//! Without --interleave each mode makes its hops in one block, so the modes see the air at
+//! different times. With it the modes take turns, each making one hop to every channel, so a
+//! change in traffic falls on all of them alike; give a full mode as a control.
 //!
 //! Before the hops it times single USB control transfers (register reads back to back and after
 //! an idle dwell, and register writes of an unchanged value) and, at 80 MHz, WirDrop's
@@ -30,10 +36,13 @@
 //! app that holds USB permission: `--fd N` (or a bare trailing number, as termux-usb -e passes it)
 //! uses that file descriptor. HOPBENCH_ARGS adds options when the caller can't pass them.
 
+use std::collections::BTreeMap;
 use std::io;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+use wirdrop_radio::radio::AWDL_BSSID;
 use wirdrop_radio::rtl8822b::hop::{self, ChannelWrites};
 use wirdrop_radio::rtl8822b::phy::Channel;
 use wirdrop_radio::{Config, Radio, UsbId};
@@ -60,6 +69,7 @@ struct Args {
     modes: Vec<Mode>,
     prewake: Duration,
     spin: bool,
+    interleave: bool,
     dump: bool,
     eco: bool,
     rx: bool,
@@ -76,6 +86,7 @@ fn parse_args() -> io::Result<Args> {
         modes: Mode::list("all").unwrap(),
         prewake: Duration::ZERO,
         spin: false,
+        interleave: false,
         dump: false,
         eco: false,
         rx: true,
@@ -97,6 +108,10 @@ fn parse_args() -> io::Result<Args> {
             }
             "--spin" => {
                 a.spin = true;
+                continue;
+            }
+            "--interleave" => {
+                a.interleave = true;
                 continue;
             }
             "--no-rx" => {
@@ -243,9 +258,15 @@ fn run() -> io::Result<()> {
         if args.spin { "spin" } else { "sleep" }
     );
 
-    // Frames heard, by the channel we were on when they arrived.
-    let cur = AtomicUsize::new(0);
-    let heard: Vec<AtomicU64> = chans.iter().map(|_| AtomicU64::new(0)).collect();
+    // Frames heard, by slot: the mode that made the last hop and the channel it went to
+    // (mode * channels + channel). The last slot takes frames that arrive outside the hop test
+    // or during a hop. AWDL frames are also counted on their own, and by sender and channel.
+    let n = chans.len();
+    let hop_slot = args.modes.len() * n;
+    let cur = AtomicUsize::new(hop_slot);
+    let heard: Vec<AtomicU64> = (0..=hop_slot).map(|_| AtomicU64::new(0)).collect();
+    let awdl: Vec<AtomicU64> = (0..=hop_slot).map(|_| AtomicU64::new(0)).collect();
+    let senders: Mutex<BTreeMap<[u8; 6], Vec<u64>>> = Mutex::new(BTreeMap::new());
     let stop = AtomicBool::new(false);
 
     std::thread::scope(|s| -> io::Result<()> {
@@ -264,7 +285,14 @@ fn run() -> io::Result<()> {
                 let r = rx.next_timeout(Duration::from_millis(100), |buf| {
                     radio.parse(buf, |f| {
                         if !f.crc_err && f.data.len() >= 10 {
-                            heard[cur.load(Relaxed)].fetch_add(1, Relaxed);
+                            let slot = cur.load(Relaxed);
+                            heard[slot].fetch_add(1, Relaxed);
+                            if let Some(ta) = awdl_sender(f.data) {
+                                awdl[slot].fetch_add(1, Relaxed);
+                                if slot != hop_slot {
+                                    senders.lock().unwrap().entry(ta).or_insert_with(|| vec![0; n])[slot % n] += 1;
+                                }
+                            }
                         }
                     })
                 });
@@ -290,7 +318,6 @@ fn run() -> io::Result<()> {
                 );
             }
             let mut at = recs.len() - 1;
-            cur.store(at, Relaxed);
 
             // Single control transfers: a harmless baseband register read.
             let mut xfer = Vec::with_capacity(200);
@@ -355,79 +382,118 @@ fn run() -> io::Result<()> {
                 }
             };
 
-            let mut run_mode = |mode: &Mode| -> io::Result<()> {
-                let name = mode.name.as_str();
-                let fast = mode.kind != Kind::Full;
-                let plans: Vec<Vec<Vec<hop::Write>>> = (0..recs.len())
-                    .map(|i| {
-                        (0..recs.len())
-                            .map(|j| match mode.kind {
-                                Kind::Lean => hop::plan_keeping(&recs[i], &recs[j], &mode.keep),
-                                _ => hop::plan(&recs[i], &recs[j]),
-                            })
-                            .collect()
-                    })
-                    .collect();
-                if fast {
-                    for i in 0..recs.len() {
-                        for j in 0..recs.len() {
-                            if i == j {
-                                continue;
-                            }
-                            println!(
-                                "{name} plan {} -> {}: {} writes (set_channel: {})",
-                                recs[i].chan.primary,
-                                recs[j].chan.primary,
-                                plans[i][j].len(),
-                                recs[j].writes.len()
-                            );
-                            if args.dump {
-                                for (a, v, len) in &plans[i][j] {
-                                    println!("    w{} 0x{a:04x} = 0x{v:08x}", len * 8);
-                                }
+            let n = recs.len();
+            let mut runs: Vec<Run> = args
+                .modes
+                .iter()
+                .map(|mode| {
+                    let plans: Vec<Vec<Vec<hop::Write>>> = (0..n)
+                        .map(|i| {
+                            (0..n)
+                                .map(|j| match mode.kind {
+                                    Kind::Lean => hop::plan_keeping(&recs[i], &recs[j], &mode.keep),
+                                    _ => hop::plan(&recs[i], &recs[j]),
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    let per = plans.iter().map(|row| row.iter().map(|p| vec![Vec::new(); p.len()]).collect()).collect();
+                    Run {
+                        mode,
+                        plans,
+                        per,
+                        hops: Vec::with_capacity(args.hops),
+                        errors: 0,
+                    }
+                })
+                .collect();
+            for run in &runs {
+                if run.mode.kind == Kind::Full {
+                    continue;
+                }
+                let name = &run.mode.name;
+                for i in 0..n {
+                    for j in 0..n {
+                        if i == j {
+                            continue;
+                        }
+                        let plan = &run.plans[i][j];
+                        println!(
+                            "{name} plan {} -> {}: {} writes (set_channel: {})",
+                            recs[i].chan.primary,
+                            recs[j].chan.primary,
+                            plan.len(),
+                            recs[j].writes.len()
+                        );
+                        if args.dump {
+                            for (a, v, len) in plan {
+                                println!("    w{} 0x{a:04x} = 0x{v:08x}", len * 8);
                             }
                         }
                     }
                 }
-                for h in &heard {
-                    h.store(0, Relaxed);
-                }
-                let mut hops = Vec::with_capacity(args.hops);
-                let mut errors = 0u32;
-                let prewake = args.prewake.min(args.dwell);
-                for _ in 0..args.hops {
-                    let to = (at + 1) % recs.len();
-                    if !prewake.is_zero() {
-                        chip.regs.r32(0x0808)?;
-                        dwell(prewake, args.spin);
-                    }
-                    let ops0 = chip.regs.usb.ops();
-                    let t = Instant::now();
-                    let r = if fast {
-                        chip.apply_hop(&plans[at][to])
-                    } else {
-                        chip.set_channel(recs[to].chan)
-                    };
-                    let us = t.elapsed().as_micros() as u64;
-                    let ops = chip.regs.usb.ops() - ops0;
-                    if let Err(e) = r {
-                        errors += 1;
-                        if errors <= 3 {
-                            eprintln!("{name} hop to {}: {e}", recs[to].chan.primary);
-                        }
-                        continue;
-                    }
-                    at = to;
-                    cur.store(at, Relaxed);
-                    let ok = landed(at);
-                    hops.push(Hop { us, ops, landed: ok });
-                    dwell(args.dwell - prewake, args.spin);
-                }
-                report(name, &hops, errors, &recs, &heard);
-                Ok(())
+            }
+
+            // Which mode makes each hop: in blocks of `hops` per mode, or with --interleave, the
+            // modes take turns, each making one hop to every channel, so they share the same air.
+            let schedule: Vec<usize> = if args.interleave {
+                (0..args.hops.div_ceil(n))
+                    .flat_map(|_| (0..runs.len()).flat_map(|m| std::iter::repeat_n(m, n)))
+                    .collect()
+            } else {
+                (0..runs.len()).flat_map(|m| std::iter::repeat_n(m, args.hops)).collect()
             };
-            for m in &args.modes {
-                run_mode(m)?;
+            let prewake = args.prewake.min(args.dwell);
+            for &m in &schedule {
+                let run = &mut runs[m];
+                let to = (at + 1) % n;
+                if !prewake.is_zero() {
+                    chip.regs.r32(0x0808)?;
+                    dwell(prewake, args.spin);
+                }
+                cur.store(hop_slot, Relaxed);
+                let mut times = Vec::new();
+                let ops0 = chip.regs.usb.ops();
+                let t = Instant::now();
+                let r = match run.mode.kind {
+                    Kind::Full => chip.set_channel(recs[to].chan),
+                    _ => chip.apply_hop_timed(&run.plans[at][to], Some(&mut times)),
+                };
+                let us = t.elapsed().as_micros() as u64;
+                let ops = chip.regs.usb.ops() - ops0;
+                if let Err(e) = r {
+                    run.errors += 1;
+                    if run.errors <= 3 {
+                        eprintln!("{} hop to {}: {e}", run.mode.name, recs[to].chan.primary);
+                    }
+                    continue;
+                }
+                for (k, t) in times.into_iter().enumerate() {
+                    run.per[at][to][k].push(t);
+                }
+                at = to;
+                cur.store(m * n + at, Relaxed);
+                let ok = landed(at);
+                run.hops.push(Hop { us, ops, landed: ok });
+                dwell(args.dwell - prewake, args.spin);
+            }
+            cur.store(hop_slot, Relaxed);
+
+            for (m, run) in runs.iter().enumerate() {
+                report(run, &recs, &heard[m * n..(m + 1) * n], &awdl[m * n..(m + 1) * n]);
+            }
+            println!(
+                "during hops (not counted above): {} frames, {} AWDL",
+                heard[hop_slot].load(Relaxed),
+                awdl[hop_slot].load(Relaxed)
+            );
+            let senders = senders.lock().unwrap();
+            if senders.is_empty() {
+                println!("AWDL senders heard: none");
+            }
+            for (ta, by) in senders.iter() {
+                let counts: Vec<String> = recs.iter().zip(by).map(|(r, c)| format!("{}: {c}", r.chan.primary)).collect();
+                println!("AWDL sender ..:{:02x}:{:02x}:{:02x}: frames {}", ta[3], ta[4], ta[5], counts.join(", "));
             }
             Ok(())
         })();
@@ -439,7 +505,33 @@ fn run() -> io::Result<()> {
     Ok(())
 }
 
-fn report(name: &str, hops: &[Hop], errors: u32, recs: &[ChannelWrites], heard: &[AtomicU64]) {
+/// One mode's plans and results.
+struct Run<'m> {
+    mode: &'m Mode,
+    /// Plan from channel i to channel j (empty for full).
+    plans: Vec<Vec<Vec<hop::Write>>>,
+    /// Time of each write of plans[i][j], in µs, one list per position in the plan.
+    per: Vec<Vec<Vec<Vec<u64>>>>,
+    hops: Vec<Hop>,
+    errors: u32,
+}
+
+/// The transmitter address of an AWDL frame (sent to or from the AWDL BSSID), or None.
+fn awdl_sender(d: &[u8]) -> Option<[u8; 6]> {
+    if d.len() < 24 || d[16..22] != AWDL_BSSID {
+        return None;
+    }
+    d[10..16].try_into().ok()
+}
+
+fn p50(us: &mut [u64]) -> f64 {
+    us.sort_unstable();
+    us[(us.len() - 1) / 2] as f64 / 1000.0
+}
+
+fn report(run: &Run, recs: &[ChannelWrites], heard: &[AtomicU64], awdl: &[AtomicU64]) {
+    let name = &run.mode.name;
+    let (hops, errors) = (&run.hops, run.errors);
     if hops.is_empty() {
         println!("{name}: no hops completed ({errors} errors)");
         return;
@@ -449,21 +541,49 @@ fn report(name: &str, hops: &[Hop], errors: u32, recs: &[ChannelWrites], heard: 
     let at = |q: usize| us[(us.len() - 1) * q / 100];
     let ops = hops.iter().map(|h| h.ops).sum::<u64>() as f64 / hops.len() as f64;
     let landed = hops.iter().filter(|h| h.landed).count();
-    let frames: Vec<String> = recs
-        .iter()
-        .zip(heard)
-        .map(|(r, h)| format!("{}: {}", r.chan.primary, h.load(Relaxed)))
-        .collect();
+    let count = |c: &[AtomicU64]| -> String {
+        recs.iter()
+            .zip(c)
+            .map(|(r, h)| format!("{}: {}", r.chan.primary, h.load(Relaxed)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     println!(
-        "{name}: {} hops, p50 {:.2} ms, p95 {:.2} ms, max {:.2} ms, mean {:.1} USB transfers per hop, landed {landed}/{}, errors {errors} | frames heard {}",
+        "{name}: {} hops, p50 {:.2} ms, p95 {:.2} ms, max {:.2} ms, mean {:.1} USB transfers per hop, landed {landed}/{}, errors {errors} | frames heard {} | AWDL frames {}",
         hops.len(),
         at(50) as f64 / 1000.0,
         at(95) as f64 / 1000.0,
         us[us.len() - 1] as f64 / 1000.0,
         ops,
         hops.len(),
-        frames.join(", ")
+        count(heard),
+        count(awdl)
     );
+    for (i, row) in run.plans.iter().enumerate() {
+        for (j, plan) in row.iter().enumerate() {
+            if i == j || plan.is_empty() || run.per[i][j].iter().all(Vec::is_empty) {
+                continue;
+            }
+            let parts: Vec<String> = plan
+                .iter()
+                .zip(&run.per[i][j])
+                .map(|((a, ..), t)| {
+                    let mut t = t.clone();
+                    if t.is_empty() {
+                        format!("{a:04x} -")
+                    } else {
+                        format!("{a:04x} {:.2}", p50(&mut t))
+                    }
+                })
+                .collect();
+            println!(
+                "    {name} {} -> {} write times p50 (ms): {}",
+                recs[i].chan.primary,
+                recs[j].chan.primary,
+                parts.join(", ")
+            );
+        }
+    }
 }
 
 fn print_times(name: &str, us: &mut [u64], ops: Option<f64>) {
@@ -509,5 +629,23 @@ fn full_speed() {
     // SAFETY: our own process's pseudo handle.
     if let Err(e) = unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) } {
         eprintln!("priority: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn awdl_sender_reads_the_transmitter_of_awdl_frames_only() {
+        let mut f = [0u8; 30];
+        f[0] = 0xd0; // action
+        f[4..10].copy_from_slice(&[0xff; 6]);
+        f[10..16].copy_from_slice(&[0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        f[16..22].copy_from_slice(&AWDL_BSSID);
+        assert_eq!(awdl_sender(&f), Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]));
+        f[21] ^= 1;
+        assert_eq!(awdl_sender(&f), None);
+        assert_eq!(awdl_sender(&f[..20]), None);
     }
 }

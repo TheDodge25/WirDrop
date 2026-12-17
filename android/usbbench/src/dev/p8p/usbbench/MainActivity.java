@@ -46,7 +46,7 @@ import java.util.Locale;
 public class MainActivity extends Activity {
     private static final String ACTION_PERMISSION = "dev.p8p.usbbench.USB_PERMISSION";
     private static final int[][] ADAPTERS = {{0x2357, 0x012e}};
-    private static final String DEFAULT_ARGS = "--channels 44,149 --bw 80 --hops 100 --dwell-ms 50 --mode fast,lean,lean+xtal,lean+rxpsel,lean+igi,lean+cck,lean+xtal+rxpsel+igi+cck --prewake-ms 2 --dump";
+    private static final String DEFAULT_ARGS = "--channels 44,149 --bw 80 --hops 100 --dwell-ms 50 --mode full,fast,lean,lean+xtal,lean+rxpsel,lean+igi,lean+cck --interleave --dump";
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private TextView log;
@@ -55,7 +55,7 @@ public class MainActivity extends Activity {
     private Button run;
     private Button runSpin;
     private volatile boolean running;
-    private volatile boolean noPrewake;
+    private volatile boolean spin;
 
     private final BroadcastReceiver permission = new BroadcastReceiver() {
         @Override
@@ -85,7 +85,7 @@ public class MainActivity extends Activity {
         run.setText("Run hop test (receive only)");
         run.setOnClickListener(v -> begin(false));
         runSpin = new Button(this);
-        runSpin.setText("Run again without the early wake-up");
+        runSpin.setText("Run again, busy-waiting between hops (--spin)");
         runSpin.setOnClickListener(v -> begin(true));
         log = new TextView(this);
         log.setTypeface(Typeface.MONOSPACE);
@@ -120,9 +120,9 @@ public class MainActivity extends Activity {
         return null;
     }
 
-    private void begin(boolean withoutPrewake) {
+    private void begin(boolean withSpin) {
         if (running) return;
-        noPrewake = withoutPrewake;
+        spin = withSpin;
         UsbDevice d = find();
         if (d == null) {
             say("No adapter found. Plug it in and try again.");
@@ -156,16 +156,15 @@ public class MainActivity extends Activity {
         List<String> cmd = new ArrayList<>();
         cmd.add(getApplicationInfo().nativeLibraryDir + "/libhopbench.so");
         cmd.addAll(Arrays.asList(args.getText().toString().trim().split("\\s+")));
-        if (noPrewake) {
-            cmd.add("--prewake-ms");
-            cmd.add("0");
-        }
+        if (spin) cmd.add("--spin");
         cmd.add("--fd");
         cmd.add("0");
-        say("$ hopbench " + String.join(" ", cmd.subList(1, cmd.size())));
+        String cmdLine = "$ hopbench " + String.join(" ", cmd.subList(1, cmd.size()));
+        say(cmdLine);
         Process p = null;
         try (ParcelFileDescriptor pfd = ParcelFileDescriptor.fromFd(conn.getFileDescriptor());
              FileWriter w = new FileWriter(out)) {
+            w.write(cmdLine + "\n");
             FileDescriptor devnull = Os.open("/dev/null", OsConstants.O_RDONLY, 0);
             synchronized (MainActivity.class) {
                 Os.dup2(pfd.getFileDescriptor(), 0);
