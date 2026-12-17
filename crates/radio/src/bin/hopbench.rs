@@ -1,13 +1,17 @@
 //! hopbench: times channel hops on an RTL8822BU. Receive only: nothing is sent.
 //!
 //!     hopbench [--channels 44,149] [--bw 80] [--hops 400] [--dwell-ms 50]
-//!              [--mode all|both|none|full,fast,lean] [--spin] [--dump] [--eco] [--no-rx]
+//!              [--mode all|both|none|full,fast,lean,lean+xtal+igi+rxpsel+cck] [--prewake-ms N]
+//!              [--spin] [--dump] [--eco] [--no-rx]
 //!
 //! full: Rtl8822b::set_channel per hop, as WirDrop changes channel today.
 //! fast: only the register writes that differ between the channels, toggles kept (hop::plan).
 //! lean: only the end state of the registers that change, toggles dropped (hop::plan_lean).
-//! all (the default) runs the three; both is full and fast. --spin busy-waits through each dwell
-//! instead of sleeping, to see what waking from idle costs.
+//! lean+xtal, lean+igi, lean+rxpsel, lean+cck (and combinations): lean, but replaying that
+//! set_channel toggle in full (hop::Keep), to find which ones reception needs.
+//! all (the default) runs full, fast and lean; both is full and fast. --spin busy-waits through
+//! each dwell instead of sleeping, to see what waking from idle costs. --prewake-ms N reads a
+//! register N ms before each hop, to wake the USB link ahead of a hop whose time is known.
 //!
 //! For each mode it prints p50/p95/max of the hop time, USB control transfers per hop, how many
 //! hops landed (RF 0x18 on path A reads back as the target channel's word, checked after the
@@ -54,6 +58,7 @@ struct Args {
     hops: usize,
     dwell: Duration,
     modes: Vec<Mode>,
+    prewake: Duration,
     spin: bool,
     dump: bool,
     eco: bool,
@@ -68,7 +73,8 @@ fn parse_args() -> io::Result<Args> {
         bw: 80,
         hops: 400,
         dwell: Duration::from_millis(50),
-        modes: vec![Mode::Full, Mode::Fast, Mode::Lean],
+        modes: Mode::list("all").unwrap(),
+        prewake: Duration::ZERO,
         spin: false,
         dump: false,
         eco: false,
@@ -115,22 +121,8 @@ fn parse_args() -> io::Result<Args> {
             "--bw" => a.bw = v.parse().map_err(|_| bad(format!("bad --bw {v}")))?,
             "--hops" => a.hops = v.parse().map_err(|_| bad(format!("bad --hops {v}")))?,
             "--dwell-ms" => a.dwell = Duration::from_millis(v.parse().map_err(|_| bad(format!("bad --dwell-ms {v}")))?),
-            "--mode" => {
-                a.modes = match v.as_str() {
-                    "all" => vec![Mode::Full, Mode::Fast, Mode::Lean],
-                    "both" => vec![Mode::Full, Mode::Fast],
-                    "none" => vec![],
-                    list => list
-                        .split(',')
-                        .map(|m| match m {
-                            "full" => Ok(Mode::Full),
-                            "fast" => Ok(Mode::Fast),
-                            "lean" => Ok(Mode::Lean),
-                            _ => Err(bad(format!("bad --mode {m}"))),
-                        })
-                        .collect::<io::Result<_>>()?,
-                }
-            }
+            "--mode" => a.modes = Mode::list(&v).ok_or_else(|| bad(format!("bad --mode {v}")))?,
+            "--prewake-ms" => a.prewake = Duration::from_millis(v.parse().map_err(|_| bad(format!("bad --prewake-ms {v}")))?),
             _ => return Err(bad(format!("unknown option {k}"))),
         }
     }
@@ -141,18 +133,45 @@ fn parse_args() -> io::Result<Args> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Mode {
+enum Kind {
     Full,
     Fast,
     Lean,
 }
 
+#[derive(Clone)]
+struct Mode {
+    name: String,
+    kind: Kind,
+    keep: Vec<hop::Keep>,
+}
+
 impl Mode {
-    fn name(self) -> &'static str {
-        match self {
-            Mode::Full => "full",
-            Mode::Fast => "fast",
-            Mode::Lean => "lean",
+    fn parse(s: &str) -> Option<Mode> {
+        let mut parts = s.split('+');
+        let kind = match parts.next()? {
+            "full" => Kind::Full,
+            "fast" => Kind::Fast,
+            "lean" => Kind::Lean,
+            _ => return None,
+        };
+        let keep = parts.map(hop::Keep::parse).collect::<Option<Vec<_>>>()?;
+        if kind != Kind::Lean && !keep.is_empty() {
+            return None;
+        }
+        Some(Mode {
+            name: s.to_string(),
+            kind,
+            keep,
+        })
+    }
+
+    fn list(s: &str) -> Option<Vec<Mode>> {
+        match s {
+            "all" => Mode::list("full,fast,lean"),
+            "both" => Mode::list("full,fast"),
+            "none" => Some(Vec::new()),
+            _ => s.split(',').map(Mode::parse).collect(),
         }
     }
 }
@@ -211,7 +230,7 @@ fn run() -> io::Result<()> {
     let chip = radio.rtw88().ok_or_else(|| io::Error::other("hopbench supports the RTL8822BU only"))?;
     let chans: Vec<Channel> = args.channels.iter().map(|&c| Channel::new(c, args.bw)).collect();
     println!(
-        "adapter {} {:04x}:{:04x}, channels {:?} at {} MHz (centres {:?}), {} hops per mode, dwell {} ms",
+        "adapter {} {:04x}:{:04x}, channels {:?} at {} MHz (centres {:?}), {} hops per mode, dwell {} ms, prewake {} ms, {}",
         radio.name(),
         usb.vid,
         usb.pid,
@@ -219,7 +238,9 @@ fn run() -> io::Result<()> {
         args.bw,
         chans.iter().map(|c| c.center).collect::<Vec<_>>(),
         args.hops,
-        args.dwell.as_millis()
+        args.dwell.as_millis(),
+        args.prewake.as_millis(),
+        if args.spin { "spin" } else { "sleep" }
     );
 
     // Frames heard, by the channel we were on when they arrived.
@@ -334,12 +355,18 @@ fn run() -> io::Result<()> {
                 }
             };
 
-            let mut run_mode = |mode: Mode| -> io::Result<()> {
-                let name = mode.name();
-                let fast = mode != Mode::Full;
-                let make = if mode == Mode::Lean { hop::plan_lean } else { hop::plan };
+            let mut run_mode = |mode: &Mode| -> io::Result<()> {
+                let name = mode.name.as_str();
+                let fast = mode.kind != Kind::Full;
                 let plans: Vec<Vec<Vec<hop::Write>>> = (0..recs.len())
-                    .map(|i| (0..recs.len()).map(|j| make(&recs[i], &recs[j])).collect())
+                    .map(|i| {
+                        (0..recs.len())
+                            .map(|j| match mode.kind {
+                                Kind::Lean => hop::plan_keeping(&recs[i], &recs[j], &mode.keep),
+                                _ => hop::plan(&recs[i], &recs[j]),
+                            })
+                            .collect()
+                    })
                     .collect();
                 if fast {
                     for i in 0..recs.len() {
@@ -367,8 +394,13 @@ fn run() -> io::Result<()> {
                 }
                 let mut hops = Vec::with_capacity(args.hops);
                 let mut errors = 0u32;
+                let prewake = args.prewake.min(args.dwell);
                 for _ in 0..args.hops {
                     let to = (at + 1) % recs.len();
+                    if !prewake.is_zero() {
+                        chip.regs.r32(0x0808)?;
+                        dwell(prewake, args.spin);
+                    }
                     let ops0 = chip.regs.usb.ops();
                     let t = Instant::now();
                     let r = if fast {
@@ -389,12 +421,12 @@ fn run() -> io::Result<()> {
                     cur.store(at, Relaxed);
                     let ok = landed(at);
                     hops.push(Hop { us, ops, landed: ok });
-                    dwell(args.dwell, args.spin);
+                    dwell(args.dwell - prewake, args.spin);
                 }
                 report(name, &hops, errors, &recs, &heard);
                 Ok(())
             };
-            for &m in &args.modes {
+            for m in &args.modes {
                 run_mode(m)?;
             }
             Ok(())

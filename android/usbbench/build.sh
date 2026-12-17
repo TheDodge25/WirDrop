@@ -18,7 +18,7 @@ cp "$root/target/aarch64-linux-android/release/hopbench" "$out/stage/lib/arm64-v
 
 "$BUILD_TOOLS/aapt2" compile --dir "$here/res" -o "$out/res.zip"
 "$BUILD_TOOLS/aapt2" link -o "$out/base.apk" -I "$ANDROID_JAR" --manifest "$here/AndroidManifest.xml" \
-    --min-sdk-version 33 --target-sdk-version 37 --version-code 2 --version-name 0.2 \
+    --min-sdk-version 33 --target-sdk-version 37 --version-code 3 --version-name 0.3 \
     --java "$out/gen" "$out/res.zip"
 javac --release 17 -nowarn -classpath "$ANDROID_JAR" -d "$out/classes" \
     $(find "$here/src" "$out/gen" -name '*.java')

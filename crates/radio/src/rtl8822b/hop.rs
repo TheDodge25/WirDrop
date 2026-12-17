@@ -88,45 +88,75 @@ pub fn plan(from: &ChannelWrites, to: &ChannelWrites) -> Vec<Write> {
 /// Like [plan], but only the end state: each register whose final value differs, written once with
 /// that value, in the order `to` last wrote them. Toggles whose end value doesn't change (the gain
 /// nudge, RF_XTALX2, REG_CCK_CHECK) are dropped. Registers whose bytes overlap are written together
-/// when any of them changes. devourer's 8822B fast retune works this way (RF 0x18 per path) without
-/// losing reception; [plan] keeps the toggles in case the chip needs them.
+/// when any of them changes.
 pub fn plan_lean(from: &ChannelWrites, to: &ChannelWrites) -> Vec<Write> {
-    let before = from.finals();
-    let after = to.finals();
-    // Keys in the order of their last write in `to`.
-    let mut order: Vec<(u16, u32)> = Vec::new();
-    for w in to.writes.iter().rev() {
-        if !order.contains(&key(w)) {
-            order.push(key(w));
+    plan_keeping(from, to, &[])
+}
+
+/// What [plan_lean] can keep of set_channel's toggles, to find which ones the radio needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keep {
+    /// RF_XTALX2 bit 19 off and on (path A), after the RF channel word.
+    Xtal,
+    /// The initial-gain nudge down and back (REG_RXIGI_A/B).
+    Igi,
+    /// REG_RXPSEL's RX path byte cleared and set again.
+    RxPsel,
+    /// REG_CCK_CHECK and 0xcbc, rewritten with the same values.
+    Cck,
+}
+
+impl Keep {
+    fn matches(self, k: (u16, u32)) -> bool {
+        match self {
+            Keep::Xtal => k == (RF_SIPI[0] as u16, 0xb8),
+            Keep::Igi => k.0 == 0x0c50 || k.0 == 0x0e50,
+            Keep::RxPsel => k.0 == 0x0808,
+            Keep::Cck => k.0 == 0x0454 || k.0 == 0x0cbc,
         }
     }
-    order.reverse();
+
+    pub fn parse(s: &str) -> Option<Keep> {
+        Some(match s {
+            "xtal" => Keep::Xtal,
+            "igi" => Keep::Igi,
+            "rxpsel" => Keep::RxPsel,
+            "cck" => Keep::Cck,
+            _ => return None,
+        })
+    }
+}
+
+/// [plan_lean], but every write `to` makes to a register in `keep` is replayed in full, in order.
+pub fn plan_keeping(from: &ChannelWrites, to: &ChannelWrites, keep: &[Keep]) -> Vec<Write> {
+    let before = from.finals();
+    let after = to.finals();
+    let kept = |k: (u16, u32)| keep.iter().any(|x| x.matches(k));
     let span = |k: &(u16, u32)| -> Option<(u32, u32)> {
         let (_, len) = after.get(k)?;
         (!is_rf(k.0)).then_some((k.0 as u32, k.0 as u32 + *len as u32))
     };
-    let mut changed: Vec<bool> = order.iter().map(|k| before.get(k) != after.get(k)).collect();
+    let keys: Vec<(u16, u32)> = after.keys().copied().collect();
+    let mut changed: HashMap<(u16, u32), bool> = keys.iter().map(|k| (*k, before.get(k) != after.get(k))).collect();
     // Overlapping registers go together.
-    for i in 0..order.len() {
-        for j in 0..order.len() {
-            if i != j
-                && changed[j]
-                && let (Some((s, e)), Some((s2, e2))) = (span(&order[i]), span(&order[j]))
+    for a in &keys {
+        for b in &keys {
+            if a != b
+                && changed[b]
+                && let (Some((s, e)), Some((s2, e2))) = (span(a), span(b))
                 && s2 < e
                 && s < e2
             {
-                changed[i] = true;
+                changed.insert(*a, true);
             }
         }
     }
-    order
+    let last: HashMap<(u16, u32), usize> = to.writes.iter().enumerate().map(|(i, w)| (key(w), i)).collect();
+    to.writes
         .iter()
-        .zip(changed)
-        .filter(|(_, c)| *c)
-        .map(|(k, _)| {
-            let (v, len) = after[k];
-            (k.0, v, len)
-        })
+        .enumerate()
+        .filter(|&(i, w)| kept(key(w)) || (changed[&key(w)] && last[&key(w)] == i))
+        .map(|(_, w)| *w)
         .collect()
 }
 
@@ -211,6 +241,19 @@ mod tests {
         let a = cw(vec![(0x808, 0x1111_1111, 4), (0x80a, 0x22, 1)]);
         let b = cw(vec![(0x808, 0x3333_3333, 4), (0x80a, 0x22, 1)]);
         assert_eq!(plan_lean(&a, &b), b.writes);
+    }
+
+    #[test]
+    fn keeping_a_toggle_replays_it_in_order() {
+        let sipi = RF_SIPI[0] as u16;
+        let x = |v: u32| (sipi, (0xb8 << 20) | v, 4);
+        let a = cw(vec![(sipi, (0x18 << 20) | 42, 4), x(0), x(1), (0xc50, 0x20, 4), (0xc50, 0x22, 4)]);
+        let b = cw(vec![(sipi, (0x18 << 20) | 155, 4), x(0), x(1), (0xc50, 0x20, 4), (0xc50, 0x22, 4)]);
+        assert_eq!(plan_keeping(&a, &b, &[Keep::Xtal]), vec![(sipi, (0x18 << 20) | 155, 4), x(0), x(1)]);
+        assert_eq!(
+            plan_keeping(&a, &b, &[Keep::Igi]),
+            vec![(sipi, (0x18 << 20) | 155, 4), (0xc50, 0x20, 4), (0xc50, 0x22, 4)]
+        );
     }
 
     #[test]
