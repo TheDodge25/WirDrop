@@ -1,7 +1,7 @@
 //! hopbench: times channel hops on an RTL8822BU over WinUSB. Receive only: nothing is sent.
 //!
-//!     hopbench [--channels 44,149] [--bw 80] [--hops 400] [--dwell-ms 50] [--mode both|full|fast]
-//!              [--dump]
+//!     hopbench [--channels 44,149] [--bw 80] [--hops 400] [--dwell-ms 50] [--mode both|full|fast|none]
+//!              [--dump] [--eco] [--no-rx]
 //!
 //! full: Rtl8822b::set_channel per hop, as WirDrop changes channel today.
 //! fast: only the register writes that differ between the channels (rtl8822b::hop), no reads.
@@ -10,6 +10,11 @@
 //! hops landed (RF 0x18 on path A reads back as the target channel's word, checked after the
 //! timed part), and the frames heard on each channel. A channel that never hears frames while
 //! others do suggests the hop didn't take. --dump prints each fast-hop plan.
+//!
+//! Before the hops it times single USB control transfers (register reads) and, at 80 MHz, WirDrop's
+//! same-block primary-channel move (Rtl8822b::set_primary, as usbfwd follows a peer within 80 MHz).
+//! Like usbfwd it opts out of Windows power throttling (EcoQoS) and runs at high priority; --eco
+//! skips that, for comparison. --no-rx runs without the receive thread.
 //!
 //!     USBFWD_VID / USBFWD_PID   adapter (default 2357:012e, TP-Link Archer T3U Nano)
 #![cfg(windows)]
@@ -44,6 +49,8 @@ struct Args {
     full: bool,
     fast: bool,
     dump: bool,
+    eco: bool,
+    rx: bool,
 }
 
 fn parse_args() -> io::Result<Args> {
@@ -56,12 +63,25 @@ fn parse_args() -> io::Result<Args> {
         full: true,
         fast: true,
         dump: false,
+        eco: false,
+        rx: true,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
-        if k == "--dump" {
-            a.dump = true;
-            continue;
+        match k.as_str() {
+            "--dump" => {
+                a.dump = true;
+                continue;
+            }
+            "--eco" => {
+                a.eco = true;
+                continue;
+            }
+            "--no-rx" => {
+                a.rx = false;
+                continue;
+            }
+            _ => {}
         }
         let v = it.next().ok_or_else(|| bad(format!("{k} needs a value")))?;
         match k.as_str() {
@@ -79,6 +99,7 @@ fn parse_args() -> io::Result<Args> {
                     "both" => (true, true),
                     "full" => (true, false),
                     "fast" => (false, true),
+                    "none" => (false, false),
                     _ => return Err(bad(format!("bad --mode {v}"))),
                 }
             }
@@ -108,6 +129,9 @@ fn run() -> io::Result<()> {
     // SAFETY: a plain call.
     unsafe { windows::Win32::Media::timeBeginPeriod(1) };
     let args = parse_args()?;
+    if !args.eco {
+        full_speed();
+    }
     let usb = UsbId {
         vid: env_hex("USBFWD_VID").unwrap_or(UsbId::T3U_NANO.vid),
         pid: env_hex("USBFWD_PID").unwrap_or(UsbId::T3U_NANO.pid),
@@ -140,6 +164,9 @@ fn run() -> io::Result<()> {
 
     std::thread::scope(|s| -> io::Result<()> {
         s.spawn(|| {
+            if !args.rx {
+                return;
+            }
             let mut rx = match radio.receiver(8) {
                 Ok(rx) => rx,
                 Err(e) => {
@@ -178,6 +205,42 @@ fn run() -> io::Result<()> {
             }
             let mut at = recs.len() - 1;
             cur.store(at, Relaxed);
+
+            // Single control transfers: a harmless baseband register read.
+            let mut xfer = Vec::with_capacity(200);
+            for _ in 0..200 {
+                let t = Instant::now();
+                chip.regs.r32(0x0808)?;
+                xfer.push(t.elapsed().as_micros() as u64);
+            }
+            print_times("usb register read", &mut xfer, None);
+
+            // WirDrop's same-block move, between the last channel and its neighbour in the block.
+            let home = recs[at].chan;
+            if args.bw == 80 {
+                let other = [home.primary + 4, home.primary.wrapping_sub(4)]
+                    .into_iter()
+                    .map(|p| Channel::new(p, 80))
+                    .find(|c| c.center == home.center && c.primary != home.primary);
+                if let Some(other) = other {
+                    let mut prim = Vec::with_capacity(100);
+                    let ops0 = chip.regs.usb.ops();
+                    for i in 0..100 {
+                        let c = if i % 2 == 0 { other } else { home };
+                        let t = Instant::now();
+                        chip.set_primary(c)?;
+                        prim.push(t.elapsed().as_micros() as u64);
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    let ops = (chip.regs.usb.ops() - ops0) as f64 / 100.0;
+                    print_times(
+                        &format!("primary move {}<->{} (set_primary)", home.primary, other.primary),
+                        &mut prim,
+                        Some(ops),
+                    );
+                    chip.set_primary(home)?;
+                }
+            }
 
             let landed = |i: usize| -> bool {
                 match (recs[i].rf18(), chip.regs.rf_read(0, 0x18, 0xfffff)) {
@@ -284,4 +347,49 @@ fn report(name: &str, hops: &[Hop], errors: u32, recs: &[ChannelWrites], heard: 
         hops.len(),
         frames.join(", ")
     );
+}
+
+fn print_times(name: &str, us: &mut [u64], ops: Option<f64>) {
+    if us.is_empty() {
+        return;
+    }
+    us.sort_unstable();
+    let at = |q: usize| us[(us.len() - 1) * q / 100];
+    println!(
+        "{name}: {} samples, p50 {:.3} ms, p95 {:.3} ms, max {:.3} ms{}",
+        us.len(),
+        at(50) as f64 / 1000.0,
+        at(95) as f64 / 1000.0,
+        us[us.len() - 1] as f64 / 1000.0,
+        ops.map(|o| format!(", {o:.1} USB transfers each")).unwrap_or_default()
+    );
+}
+
+/// As usbfwd: out of Windows power throttling (EcoQoS), timer resolution kept, high priority.
+fn full_speed() {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, HIGH_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetPriorityClass,
+        SetProcessInformation,
+    };
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        StateMask: 0,
+    };
+    // SAFETY: our own process's pseudo handle and a struct of the size passed.
+    if let Err(e) = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            &state as *const PROCESS_POWER_THROTTLING_STATE as *const _,
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    } {
+        eprintln!("power throttling: {e}");
+    }
+    // SAFETY: our own process's pseudo handle.
+    if let Err(e) = unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) } {
+        eprintln!("priority: {e}");
+    }
 }
