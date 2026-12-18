@@ -193,6 +193,8 @@ struct Stats {
     move_us: AtomicU64,
     move_max_us: AtomicU64,
     move_fail: AtomicU64,
+    /// Of those, moves to another 80 MHz ([Radio::tune]).
+    home_moves: AtomicU64,
     /// 처음 채널이 아닌 주 채널에 있을 때 우리에게 온 데이터 프레임.
     rx_to_us_moved: AtomicU64,
 }
@@ -343,8 +345,9 @@ struct Relay {
     restart: AtomicBool,
     /// 순수 TCP ACK를 보내기 전에 기다리는 조용한 시간(µs, 0이면 곧바로 보냄).
     ack_quiet_us: i64,
-    /// 처음 채널과 지금 주 채널 ([Radio::set_primary]로 같은 80 MHz 안에서 옮김).
-    home: u8,
+    /// The channel whose 80 MHz we're on (the first one, or where the host moved us with
+    /// [Radio::tune]) and the primary channel now ([Radio::set_primary] within that 80 MHz).
+    home: AtomicU8,
     primary: AtomicU8,
     /// AWDL 상대마다 부드럽게 한 RSSI(0-100)와 마지막으로 들린 때: 가장 약한 것이 수신 이득의
     /// 한계를 정합니다.
@@ -954,7 +957,7 @@ impl Relay {
         if to_us && ty == 2 {
             s.rx_to_us.fetch_add(1, Relaxed);
             s.rx_to_us_bytes.fetch_add(len as u64, Relaxed);
-            if self.primary.load(Relaxed) != self.home {
+            if self.primary.load(Relaxed) != self.home.load(Relaxed) {
                 s.rx_to_us_moved.fetch_add(1, Relaxed);
             }
             if len > 200 {
@@ -1099,10 +1102,11 @@ impl Relay {
         let moves = g(&s.moves);
         if let Some(avg) = g(&s.move_us).checked_div(moves) {
             log!(
-                "primary channel moves {moves} (avg {avg} us, max {} us, failed {}) | data to us off channel {} {}",
+                "primary channel moves {moves} (avg {avg} us, max {} us, failed {}, to another 80 MHz {}) | data to us off channel {} {}",
                 g(&s.move_max_us),
                 g(&s.move_fail),
-                self.home,
+                g(&s.home_moves),
+                self.home.load(Relaxed),
                 g(&s.rx_to_us_moved)
             );
         }
@@ -1590,7 +1594,7 @@ fn run() -> io::Result<()> {
         answers_paused: Mutex::new(None),
         restart: AtomicBool::new(false),
         ack_quiet_us,
-        home: channel,
+        home: AtomicU8::new(channel),
         primary: AtomicU8::new(channel),
         up: Mutex::new(Vec::with_capacity(UP_MAX)),
         up_batch: env_num::<u32>("USBFWD_UP_BATCH").unwrap_or(1) != 0,
@@ -1685,7 +1689,15 @@ fn run() -> io::Result<()> {
         let peers = radio.peers();
         radio.close();
         radio = Radio::open(cfg.clone())?;
-        relay.primary.store(relay.home, Relaxed);
+        // Back where the host had moved us, if it had.
+        let home = relay.home.load(Relaxed);
+        if home != radio.home()
+            && let Err(e) = radio.tune(home)
+        {
+            log!("channel {home}: {e}; on {} again", radio.home());
+            relay.home.store(radio.home(), Relaxed);
+        }
+        relay.primary.store(relay.home.load(Relaxed), Relaxed);
         radio.restore_peers(peers);
         voice_access(&radio);
         *relay.answers.lock().unwrap() = AnswerWindow::new();
@@ -1786,15 +1798,22 @@ fn watchdog(radio: &Radio, relay: &Relay) {
     }
 }
 
-/// 호스트가 청한 같은 80 MHz 안의 주 채널로 옮기고 ([Radio::set_primary]) 걸린 시간을 셉니다.
+/// Moves the radio to the channel the host asked for ([Radio::tune]) and counts the time it
+/// took: within our 80 MHz only the primary channel; elsewhere, our new home.
 fn move_primary(radio: &Radio, relay: &Relay, ch: u8) {
     if relay.primary.load(Relaxed) == ch {
         return;
     }
     let s = &relay.stats;
     let t = Instant::now();
-    match radio.set_primary(ch) {
-        Ok(()) => {
+    match radio.tune(ch) {
+        Ok(true) => {
+            let from = relay.home.swap(ch, Relaxed);
+            relay.primary.store(ch, Relaxed);
+            s.home_moves.fetch_add(1, Relaxed);
+            log!("moved from channel {from}'s {} MHz to channel {ch}'s in {} ms", radio.cfg.bw_mhz, t.elapsed().as_millis());
+        }
+        Ok(false) => {
             let us = t.elapsed().as_micros() as u64;
             relay.primary.store(ch, Relaxed);
             s.move_us.fetch_add(us, Relaxed);

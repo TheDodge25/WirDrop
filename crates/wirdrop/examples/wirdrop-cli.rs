@@ -40,6 +40,8 @@ struct Args {
     /// usbfwd takes the adapter's usbfs fd from our stdin (Android).
     fd_stdin: bool,
     tx_ampdu: bool,
+    /// Move our channel to where the peer sending to us spends its slots (Tuning::roam).
+    roam: bool,
     rx_stbc: bool,
     beamformee: bool,
     data_vht: Option<String>,
@@ -75,6 +77,7 @@ fn parse() -> io::Result<Args> {
         stop_file: None,
         fd_stdin: false,
         tx_ampdu: true,
+        roam: true,
         rx_stbc: false,
         beamformee: false,
         data_vht: None,
@@ -98,6 +101,7 @@ fn parse() -> io::Result<Args> {
             "--wait" => a.wait = value()?.parse().map_err(|_| bad("--wait SECS"))?,
             "--stop-file" => a.stop_file = Some(value()?.into()),
             "--fd-stdin" => a.fd_stdin = true,
+            "--no-roam" => a.roam = false,
             "--tx-ampdu" => a.tx_ampdu = true,
             "--no-tx-ampdu" => a.tx_ampdu = false,
             "--rx-stbc" => a.rx_stbc = true,
@@ -149,6 +153,7 @@ async fn main() -> io::Result<()> {
     config.usbfwd.fd_on_stdin = args.fd_stdin;
     config.channel = args.channel;
     config.tuning.tx_ampdu = args.tx_ampdu;
+    config.tuning.roam = args.roam;
     config.tuning.rx_stbc = args.rx_stbc;
     config.tuning.beamformee = args.beamformee;
     config.usbfwd.data_vht = args.data_vht.clone();

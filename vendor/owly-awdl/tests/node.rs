@@ -254,6 +254,60 @@ fn a_fixed_radio_follows_a_peer_to_its_other_channel_while_tcp_flows() {
     assert_eq!(tuned, 149);
 }
 
+/// Config::roam: once the peer that sends to us spends more of its slots in another 80 MHz than
+/// in ours, our own channel moves there (its most used primary channel), following it over the
+/// rest of that 80 MHz; once no peer has sent to us for ROAM_IDLE_US, back where we started.
+#[test]
+fn a_fixed_radio_moves_to_where_the_peer_sending_to_it_spends_its_slots() {
+    let radio = RadioConstraints {
+        channel: Channel(149),
+        presence: Presence::Fixed,
+    };
+    let mut cfg = Config::new(US, "owly", radio);
+    cfg.follow = vec![Channel(153), Channel(157), Channel(161)];
+    cfg.roam = vec![[36, 40, 44, 48].map(Channel).to_vec(), [149, 153, 157, 161].map(Channel).to_vec()];
+    let mut n = Node::new(cfg, START);
+    let tunes = |a: &[Action]| a.iter().filter_map(|a| match a { Action::Tune(c) => Some(c.0), _ => None }).collect::<Vec<_>>();
+    // As an iPad on a Wi-Fi network on 44 sent it, idle: three slots there, two on 149.
+    let idle = seq([44, 44, 149, 0, 0, 0, 0, 0, 6, 149, 44, 0, 0, 0, 0, 0]);
+    let t = meet(&mut n, &idle);
+    // Heard, but sending us nothing: we stay.
+    assert!(tunes(&tick(&mut n, t.plus(300_000))).is_empty());
+    assert_eq!(n.channel(), Channel(149));
+
+    // It opens a connection to us: we move to 44.
+    let t = t.plus(400_000);
+    feed(&mut n, t, &data_from_phone(&tcp_syn()));
+    let t = t.plus(300_000);
+    assert_eq!(tunes(&tick(&mut n, t)), [44]);
+    assert_eq!(n.channel(), Channel(44));
+    assert_eq!(n.sequence().channels(), [44; SLOTS]);
+    assert_eq!(n.stats().roams, 1);
+
+    // As it sent while sending us 50 MB: we follow it to 48 and stay on 44's 80 MHz.
+    let busy = [44, 44, 149, 44, 44, 44, 48, 48, 6, 149, 44, 149, 149, 149, 48, 48];
+    feed(&mut n, t, &phone_frame(subtype::MIF, &seq(busy), 400, 64));
+    let t = bulk_from_phone(&mut n, t, 64);
+    tick(&mut n, t.plus(60_000));
+    let ours = [44, 44, 44, 44, 44, 44, 48, 48, 44, 44, 44, 44, 44, 44, 48, 48];
+    assert_eq!(n.following().map(|(m, s)| (m, s.channels())), Some((PHONE, ours)));
+    assert_eq!(n.channel(), Channel(44));
+
+    // Still heard but sending nothing: on 44 for ROAM_IDLE_US, then back on 149.
+    let mut back = None;
+    for s in 1..=25u64 {
+        let at = t.plus(s * 1_000_000);
+        let mut tt = tunes(&feed(&mut n, at, &phone_frame(subtype::PSF, &seq(busy), 400, 64)));
+        tt.extend(tunes(&tick(&mut n, at.plus(1_000))));
+        if tt.contains(&149) {
+            back.get_or_insert(s);
+        }
+    }
+    assert_eq!(back, Some(20), "back home 20 s after the last data");
+    assert_eq!(n.sequence().channels(), [149; SLOTS]);
+    assert_eq!(n.stats().roams, 2);
+}
+
 // spec: AWDL-12
 #[test]
 fn a_fixed_radio_advertises_its_channel_in_every_slot() {

@@ -154,6 +154,7 @@ where
                 }
             };
             let result = rt.block_on(run(Driver {
+                home: cfg.radio.channel.0,
                 node: Node::new(cfg, Time(1)),
                 epoch: Instant::now(),
                 air,
@@ -248,6 +249,8 @@ struct Driver<A, N> {
     overlap: Option<(MacAddr, u8)>,
     /// The peer followed and our sequence meanwhile, as last logged ([Node::following]).
     following: Option<(MacAddr, [u8; 16])>,
+    /// Our own channel, as last logged ([crate::Config::roam]).
+    home: u8,
     /// Each peer's slots on our channel, as last logged, and when they were last looked at.
     slots: Vec<(MacAddr, usize)>,
     slots_checked: Time,
@@ -316,8 +319,29 @@ impl<A: Air, N: Netif> Driver<A, N> {
             }
         }
         self.log_overlap();
+        self.log_home();
         self.log_following();
         self.log_slots();
+    }
+
+    /// Says when our own channel moves to another 80 MHz ([crate::Config::roam]).
+    fn log_home(&mut self) {
+        let now = self.node.channel().0;
+        if now == self.home {
+            return;
+        }
+        // The peer that sent to us last, whose slots it went after (or, back home, used to).
+        let last = self
+            .node
+            .peers()
+            .filter(|p| p.valid && p.last_to_us.is_some())
+            .max_by_key(|p| p.last_to_us)
+            .and_then(|p| Some((p.mac, p.sequence?.channels())));
+        match last {
+            Some((m, seq)) => tracing::info!("our channel {} -> {now} ({} moves); {m}, last to send to us, has slots {seq:?}", self.home, self.node.stats().roams),
+            None => tracing::info!("our channel {} -> {now} ({} moves)", self.home, self.node.stats().roams),
+        }
+        self.home = now;
     }
 
     /// Says when the node starts or stops following a peer's slots on another channel, or

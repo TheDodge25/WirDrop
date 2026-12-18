@@ -2,6 +2,7 @@
 //! RTL8822BU(TP-Link Archer T3U Nano, rtw88에서 옮김)와 RTL8912AU(ipTIME BE6500UA, rtw89에서 옮김).
 use std::io;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 
 use crate::chip::err;
@@ -255,6 +256,8 @@ pub struct Radio {
     pub cfg: Config,
     /// RTL8922A: 우리에게 보내는 상대들의 MACID와 받는 쪽 Block Ack 합의.
     peers: Mutex<Peers>,
+    /// The channel whose 80 MHz the radio is on: cfg.channel, or where [Radio::tune] moved it.
+    home: AtomicU8,
 }
 
 /// RTL8922A가 MACID를 주는 상대 수 (MACID 1..=PEER_SLOTS).
@@ -311,6 +314,7 @@ impl Radio {
         chip.coex_wifi_only()?;
         let radio = Radio {
             chip: Chip::Rtw88(chip),
+            home: AtomicU8::new(cfg.channel),
             cfg,
             peers: Mutex::default(),
         };
@@ -354,6 +358,7 @@ impl Radio {
         );
         Ok(Radio {
             chip: Chip::Rtw89(Box::new(chip)),
+            home: AtomicU8::new(cfg.channel),
             cfg,
             peers: Mutex::default(),
         })
@@ -444,15 +449,10 @@ impl Radio {
     /// 처음 채널과 같은 묶음(중심과 폭) 안의 주 채널 primary로 옮깁니다: 레지스터 몇 개만 바뀝니다
     /// (AWDL 상대의 슬롯을 따라갈 때). 묶음 밖의 채널은 거절합니다.
     pub fn set_primary(&self, primary: u8) -> io::Result<()> {
-        let outside = || {
-            err(format!(
-                "channel {primary} is outside channel {}'s {} MHz",
-                self.cfg.channel, self.cfg.bw_mhz
-            ))
-        };
+        let outside = || err(format!("channel {primary} is outside channel {}'s {} MHz", self.home(), self.cfg.bw_mhz));
         match &self.chip {
             Chip::Rtw88(c) => {
-                let (home, to) = (Channel::new(self.cfg.channel, self.cfg.bw_mhz), Channel::new(primary, self.cfg.bw_mhz));
+                let (home, to) = (Channel::new(self.home(), self.cfg.bw_mhz), Channel::new(primary, self.cfg.bw_mhz));
                 if to.center != home.center || to.bw != home.bw {
                     return Err(outside());
                 }
@@ -460,13 +460,46 @@ impl Radio {
             }
             Chip::Rtw89(c) => {
                 let bw = rtw89_bw(self.cfg.bw_mhz);
-                let (home, to) = (rtl8922a::Chan::around(self.cfg.channel, bw), rtl8922a::Chan::around(primary, bw));
+                let (home, to) = (rtl8922a::Chan::around(self.home(), bw), rtl8922a::Chan::around(primary, bw));
                 if to.center != home.center || to.bw != home.bw || to.band != home.band {
                     return Err(outside());
                 }
                 c.set_primary(&to)
             }
         }
+    }
+
+    /// The channel whose 80 MHz (or whatever cfg.bw_mhz is) the radio is on now.
+    pub fn home(&self) -> u8 {
+        self.home.load(Ordering::Relaxed)
+    }
+
+    /// Moves the radio to `channel`: within the 80 MHz it's on, only the primary channel
+    /// ([Radio::set_primary], about a millisecond); elsewhere a full channel switch with the
+    /// same settings as at start and a new IQK (about a tenth of a second), after which
+    /// `channel` is the radio's new home. Says whether it was the latter.
+    pub fn tune(&self, channel: u8) -> io::Result<bool> {
+        let Chip::Rtw88(c) = &self.chip else {
+            return self.set_primary(channel).map(|()| false);
+        };
+        let (home, to) = (Channel::new(self.home(), self.cfg.bw_mhz), Channel::new(channel, self.cfg.bw_mhz));
+        if to.center == home.center && to.bw == home.bw {
+            return self.set_primary(channel).map(|()| false);
+        }
+        c.set_channel(to)?;
+        // From here on the radio is on the new channel, whatever IQK says.
+        self.home.store(channel, Ordering::Relaxed);
+        if let Some(p) = self.cfg.tx_power {
+            c.set_tx_power(p)?;
+        }
+        let fail = c.iqk()?;
+        if fail != 0 {
+            tracing::warn!("IQK on channel {channel}: fail mask 0x{fail:02x}");
+        }
+        if let Some(igi) = self.cfg.igi {
+            c.set_igi(igi)?;
+        }
+        Ok(true)
     }
 
     fn fill_desc(&self, d: &mut [u8], f: &TxFrame) {

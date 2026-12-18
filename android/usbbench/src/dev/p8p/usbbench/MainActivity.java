@@ -67,9 +67,7 @@ public class MainActivity extends Activity {
     private Button run;
     private Button runSpin;
     private Button receive;
-    private Button receive44;
     private EditText airdropOpts;
-    private volatile int channel = 149;
     private Button stop;
     private volatile boolean running;
     private volatile Job job = Job.HOPS;
@@ -105,20 +103,11 @@ public class MainActivity extends Activity {
         });
         receive = new Button(this);
         receive.setText("Receive AirDrop (keep this screen open)");
-        receive.setOnClickListener(v -> {
-            channel = 149;
-            begin(Job.AIRDROP);
-        });
-        // Test: sit on 44 (80 MHz, 36-48), where an iPhone or iPad spends the slots it gives its
-        // Wi-Fi network, instead of 149.
-        receive44 = new Button(this);
-        receive44.setText("Receive AirDrop on channel 44 (speed test)");
-        receive44.setOnClickListener(v -> {
-            channel = 44;
-            begin(Job.AIRDROP);
-        });
+        // Starts on 149 and moves to where the sender spends its time (its Wi-Fi network's
+        // channel, when that's 36-48 or 149-161).
+        receive.setOnClickListener(v -> begin(Job.AIRDROP));
         airdropOpts = new EditText(this);
-        airdropOpts.setHint("extra AirDrop options (optional)");
+        airdropOpts.setHint("extra AirDrop options (optional), e.g. --channel 44 or --no-roam");
         airdropOpts.setTextSize(13);
         stop = new Button(this);
         stop.setText("Stop receiving");
@@ -140,7 +129,6 @@ public class MainActivity extends Activity {
         scroll = new ScrollView(this);
         scroll.addView(log);
         root.addView(receive);
-        root.addView(receive44);
         root.addView(stop);
         root.addView(airdropOpts);
         root.addView(args);
@@ -218,8 +206,7 @@ public class MainActivity extends Activity {
                     "--state", new File(getFilesDir(), "state").getAbsolutePath(),
                     "--save", save.getAbsolutePath(),
                     "--name", Build.MODEL,
-                    "--stop-file", stopFile().getAbsolutePath(),
-                    "--channel", Integer.toString(channel)));
+                    "--stop-file", stopFile().getAbsolutePath()));
             String extra = airdropOpts.getText().toString().trim();
             if (!extra.isEmpty()) cmd.addAll(Arrays.asList(extra.split("\\s+")));
         } else {
@@ -299,7 +286,6 @@ public class MainActivity extends Activity {
             run.setEnabled(!r);
             runSpin.setEnabled(!r);
             receive.setEnabled(!r);
-            receive44.setEnabled(!r);
             stop.setEnabled(r && airdrop);
         });
     }

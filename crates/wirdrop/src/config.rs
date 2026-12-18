@@ -54,6 +54,10 @@ pub struct Tuning {
     /// 전송 중인 상대가 Wi-Fi 때문에 우리 80 MHz 안의 다른 채널(149면 153, 157, 161)에 머무는 슬롯에
     /// 무선도 그 주 채널로 옮겨 따라갑니다 (owly_awdl::Config::follow). 80 MHz일 때만.
     pub follow_channels: bool,
+    /// Moves our own channel to the 80 MHz where the peer sending to us spends the most slots
+    /// (owly_awdl::Config::roam), among [ROAM_BLOCKS], and back once it's quiet. 80 MHz only.
+    /// An iPad on a Wi-Fi network on 44 sent 50 MB at 1.6 MB/s to us on 149 and 12.9 MB/s on 44.
+    pub roam: bool,
 }
 
 impl Tuning {
@@ -75,6 +79,7 @@ impl Tuning {
             beamformee: false,
             awdl_ext_flags: 0,
             follow_channels: true,
+            roam: true,
         }
     }
 }
@@ -133,6 +138,18 @@ pub fn awdl_config(mac: [u8; 6], name: &str, channel: u8, tuning: &Tuning) -> io
 
 /// 5 GHz channel이 든 80 MHz 묶음의 다른 주 채널들 (149면 153, 157, 161). 묶음은 36과 149에서
 /// 16씩 시작하고, 묶음이 없는 채널(165 등)과 2.4 GHz는 빈 목록.
+/// The 80 MHz channels our own channel may move to ([Tuning::roam]), as their primary channels:
+/// UNII-1 and UNII-3, which need no radar detection (DFS), unlike everything between.
+pub const ROAM_BLOCKS: [[u8; 4]; 2] = [[36, 40, 44, 48], [149, 153, 157, 161]];
+
+/// [Tuning::roam] for a radio starting on `channel`: [ROAM_BLOCKS], if `channel` is in one.
+pub fn roam_blocks(channel: u8) -> Vec<Vec<Channel>> {
+    if !ROAM_BLOCKS.iter().any(|b| b.contains(&channel)) {
+        return Vec::new();
+    }
+    ROAM_BLOCKS.iter().map(|b| b.map(Channel).to_vec()).collect()
+}
+
 pub fn same_80mhz(channel: u8) -> Vec<Channel> {
     let start = match channel {
         36..=64 | 100..=144 => 36 + (channel - 36) / 16 * 16,
@@ -149,6 +166,18 @@ fn invalid(msg: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roaming_stays_off_dfs_channels() {
+        let blocks = roam_blocks(149);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0], [36, 40, 44, 48].map(Channel));
+        assert_eq!(roam_blocks(44), blocks);
+        // Starting on a DFS or 2.4 GHz channel: no roaming at all.
+        assert!(roam_blocks(52).is_empty());
+        assert!(roam_blocks(6).is_empty());
+        assert!(Tuning::usb_adapter().roam);
+    }
 
     #[test]
     fn usb_tuning_matches_the_measured_bridge() {

@@ -10,7 +10,7 @@ use tokio::sync::watch;
 use owly_airdrop::driver::net::Net;
 
 use crate::air::UdpAir;
-use crate::config::{Tuning, awdl_config, same_80mhz};
+use crate::config::{Tuning, awdl_config, roam_blocks, same_80mhz};
 #[cfg(windows)]
 use crate::netif::{self, WintunNetif};
 use crate::usbfwd::{Usbfwd, UsbfwdOptions};
@@ -100,6 +100,9 @@ impl Link {
         let mut awdl = awdl_config(cfg.mac, &cfg.name, cfg.channel, &cfg.tuning)?;
         if cfg.tuning.follow_channels && cfg.usbfwd.bandwidth_mhz == 80 {
             awdl.follow = same_80mhz(cfg.channel);
+        }
+        if cfg.tuning.roam && cfg.usbfwd.bandwidth_mhz == 80 {
+            awdl.roam = roam_blocks(cfg.channel);
         }
         let mut usb = cfg.usbfwd.clone();
         if cfg.tuning.tx_ampdu {

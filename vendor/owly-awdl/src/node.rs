@@ -63,7 +63,8 @@ pub enum Action {
     /// Hand this packet to the IP stack.
     Deliver(Ipv6Packet),
     /// Move the radio to this channel, after the frames handed to it so far: one of
-    /// [Config::follow], or its own channel again.
+    /// [Config::follow], its own channel again, or a new own channel in another 80 MHz
+    /// ([Config::roam]), which takes a full channel switch.
     Tune(Channel),
 }
 
@@ -154,6 +155,14 @@ pub struct Config {
     /// announces them. An iPhone on a Wi-Fi network on channel 161 spends half its slots there,
     /// away from our 149, and data with it moved at a third of the speed. Empty: never moves.
     pub follow: Vec<Channel>,
+    /// 80 MHz channels, each as its primary channels (36, 40, 44, 48), that a [Presence::Fixed]
+    /// radio may move its own channel to. When the peer sending to us spends more of its slots
+    /// in another of them than in ours, the node moves there: its own channel becomes the
+    /// peer's most used primary channel there, and [Config::follow] (if set) the others. Once
+    /// no peer has sent to us for [ROAM_IDLE_US] it goes back to the channel it started on.
+    /// An iPad on a Wi-Fi network on 44 spent 5 of its 16 slots on our 149 and 10 on 44 and
+    /// 48: 50 MB came at 1.6 MB/s on 149 and 12.9 MB/s on 44. Empty: never moves.
+    pub roam: Vec<Vec<Channel>>,
 }
 
 impl Config {
@@ -180,6 +189,7 @@ impl Config {
             ext_flags: 0,
             tx_addba: false,
             follow: Vec::new(),
+            roam: Vec::new(),
         }
     }
 }
@@ -207,6 +217,8 @@ pub struct Stats {
     pub addba_refused: u64,
     /// Times the radio was moved to another channel ([Action::Tune]).
     pub tunes: u64,
+    /// Times our own channel moved to another 80 MHz ([Config::roam]).
+    pub roams: u64,
     /// Action frames ignored for coming in below the RSSI threshold, and the last such sender.
     pub rx_too_weak: u64,
     pub last_too_weak: Option<(MacAddr, i8)>,
@@ -255,6 +267,12 @@ const FOLLOW_IDLE_US: u64 = 1_500_000;
 const FOLLOW_KEEP_US: u64 = 300_000;
 /// How often whom to follow, and where, is looked at again.
 const FOLLOW_CHECK_US: u64 = 50_000;
+/// [Config::roam]: how often where to be is looked at again; the least time between two moves,
+/// each of which costs the radio about a tenth of a second; and how long after a peer last sent
+/// to us the node still stays where that peer is.
+const ROAM_CHECK_US: u64 = 250_000;
+const ROAM_DWELL_US: u64 = 5_000_000;
+pub const ROAM_IDLE_US: u64 = 20_000_000;
 /// Unicast packets waiting for their peer's slot at most. Beyond it the
 /// oldest is dropped, so a host should stop handing in packets while
 /// [`Node::backlog`] is this long, as legacy stopped reading `awdl0`.
@@ -288,6 +306,20 @@ fn is_tcp(p: &Ipv6Packet) -> bool {
 }
 
 /// Counts a packet to or from `peer` toward its bulk transfer, if it's a full-size TCP segment.
+/// [Config::roam]: where to move our own channel `home` to, given the sequence of the peer that
+/// sends to us: the peer's most used primary channel in the 80 MHz of `blocks` where it spends
+/// more slots than in ours. None: stay.
+fn roam_target(blocks: &[Vec<Channel>], home: Channel, theirs: &Sequence) -> Option<Channel> {
+    let slots_on = |cs: &[Channel]| (0..SLOTS).filter(|&i| cs.iter().any(|c| c.0 == theirs.channel(i))).count();
+    let here = slots_on(blocks.iter().find(|b| b.contains(&home)).map_or(&[home][..], |b| &b[..]));
+    let (block, n) = blocks.iter().map(|b| (b, slots_on(b))).max_by_key(|&(_, n)| n)?;
+    if n <= here {
+        return None;
+    }
+    // The first of the most used, so ties go to the lower channel.
+    block.iter().copied().rev().max_by_key(|&c| slots_on(&[c]))
+}
+
 fn note_bulk(peer: &mut Peer, packet: &Ipv6Packet, now: Time) {
     if !is_tcp(packet) || packet.data.len() < BULK_SEGMENT {
         return;
@@ -330,6 +362,12 @@ pub struct Node {
     next_follow: Time,
     /// The channel the radio was last moved to.
     tuned: u8,
+    /// [Config::roam]: the channel we started on, whether [Config::follow] was set, when to look
+    /// again, and when our own channel last moved.
+    origin: Channel,
+    follow_on: bool,
+    next_roam: Time,
+    roamed_at: Option<Time>,
 }
 
 /// Our Block Ack session toward a peer.
@@ -344,6 +382,8 @@ impl Node {
     pub fn new(cfg: Config, now: Time) -> Node {
         let clock = Clock::new(now);
         let tuned = cfg.radio.channel.0;
+        let cfg_channel = cfg.radio.channel;
+        let follow_on = !cfg.follow.is_empty();
         Node {
             election: Election::own(cfg.addr),
             sequence: Sequence::fixed(cfg.radio.channel),
@@ -368,6 +408,10 @@ impl Node {
             follow: None,
             next_follow: now,
             tuned,
+            origin: cfg_channel,
+            follow_on,
+            next_roam: now,
+            roamed_at: None,
         }
     }
 
@@ -464,6 +508,11 @@ impl Node {
     /// meanwhile.
     pub fn following(&self) -> Option<(MacAddr, Sequence)> {
         self.follow
+    }
+
+    /// Our own channel now: the one we started on, or where [Config::roam] moved us.
+    pub fn channel(&self) -> Channel {
+        self.cfg.radio.channel
     }
 
     fn next_seq(&mut self) -> u16 {
@@ -690,6 +739,10 @@ impl Node {
                 && let Some(p) = self.peers.get_mut(&src)
             {
                 note_bulk(p, &packet, now);
+                // Not the answers to our own echoes, which every peer sends.
+                if !packet.is_echo_reply(ECHO_ID) {
+                    p.last_to_us = Some(now);
+                }
             }
             if valid {
                 if packet.dst == self.cfg.addr && packet.is_echo_reply(ECHO_ID) {
@@ -763,6 +816,7 @@ impl Node {
     }
 
     fn service(&mut self, now: Time, out: &mut Vec<Action>) {
+        self.service_roam(now, out);
         self.service_follow(now, out);
         if now >= self.next_tick {
             self.tick(now, out);
@@ -860,6 +914,54 @@ impl Node {
             ranking,
         );
         self.adopt_sequence();
+    }
+
+    /// [Config::roam]: moves our own channel to the 80 MHz where the peer sending to us (the one
+    /// we follow, else the one that sent last) spends the most slots, and back to where we started
+    /// once no peer has sent to us for [ROAM_IDLE_US].
+    fn service_roam(&mut self, now: Time, out: &mut Vec<Action>) {
+        if self.cfg.roam.is_empty() || !self.fixed() || now < self.next_roam {
+            return;
+        }
+        self.next_roam = now.plus(ROAM_CHECK_US);
+        if self.roamed_at.is_some_and(|t| now.since(t) < ROAM_DWELL_US) {
+            return;
+        }
+        let talking = |p: &&Peer| p.valid && p.sequence.is_some() && p.last_to_us.is_some_and(|t| now.since(t) < ROAM_IDLE_US);
+        let peer = self
+            .follow
+            .and_then(|(m, _)| self.peers.get(&m))
+            .filter(talking)
+            .or_else(|| self.peers.values().filter(talking).max_by_key(|p| p.last_to_us));
+        let to = match peer.and_then(|p| p.sequence) {
+            Some(theirs) => roam_target(&self.cfg.roam, self.cfg.radio.channel, &theirs),
+            None => Some(self.origin),
+        };
+        if let Some(to) = to
+            && to != self.cfg.radio.channel
+        {
+            self.move_home(now, to, out);
+        }
+    }
+
+    /// Makes `to` our own channel ([Config::roam]) and moves the radio there.
+    fn move_home(&mut self, now: Time, to: Channel, out: &mut Vec<Action>) {
+        self.cfg.radio.channel = to;
+        if self.follow_on {
+            self.cfg.follow = self
+                .cfg
+                .roam
+                .iter()
+                .find(|b| b.contains(&to))
+                .map_or_else(Vec::new, |b| b.iter().copied().filter(|&c| c != to).collect());
+        }
+        self.follow = None;
+        self.sequence = Sequence::fixed(to);
+        self.roamed_at = Some(now);
+        self.stats.roams += 1;
+        self.tuned = to.0;
+        self.stats.tunes += 1;
+        out.push(Action::Tune(to));
     }
 
     /// [Config::follow]: picks the peer to follow, the one in a bulk transfer with us (the same one

@@ -41,6 +41,8 @@ pub struct Peer {
     /// The bulk transfer with it, if one runs: when its last full-size TCP segment went to it or
     /// came from it, and how many have in this run ([crate::node]'s BULK_GAP_US apart at most).
     pub bulk: Option<(Time, u32)>,
+    /// When it last sent us unicast data (not counting answers to our echoes).
+    pub last_to_us: Option<Time>,
 }
 
 /// What a host is told about a peer that has turned valid.
@@ -72,6 +74,7 @@ impl Peer {
             rx_unicast: 0,
             rx_multicast: 0,
             bulk: None,
+            last_to_us: None,
         }
     }
 
