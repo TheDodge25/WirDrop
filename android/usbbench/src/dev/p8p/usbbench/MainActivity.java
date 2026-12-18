@@ -379,7 +379,8 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        stopReceiving();
+        // A screen rebuilt for a change the manifest doesn't list carries on with the same engine.
+        if (!isChangingConfigurations()) stopReceiving();
         stopWake();
         unregisterReceiver(permission);
         super.onDestroy();

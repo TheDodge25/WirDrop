@@ -17,10 +17,14 @@
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:extractNativeLibs="true"
         android:allowBackup="false">
+        <!-- configChanges: turning the phone (or resizing the window, or a keyboard, theme or
+             font change) keeps this screen as it is instead of rebuilding it, which lost the log
+             and the buttons' state and, before 0.7.5, stopped a running transfer. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:launchMode="singleTop">
+            android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
