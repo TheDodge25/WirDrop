@@ -250,7 +250,8 @@ public class MainActivity extends Activity {
                             .redirectErrorStream(true);
                     // The engine's stop file and temporary files go in our cache, not /data/local/tmp.
                     pb.environment().put("TMPDIR", getCacheDir().getAbsolutePath());
-                    pb.environment().put("RUST_LOG", "info");
+                    // Each AirDrop connection and request, to see why a send from an iPhone fails.
+                    pb.environment().put("RUST_LOG", "info,owly_airdrop::driver::receiver=debug");
                     p = pb.start();
                 } finally {
                     Os.dup2(devnull, 0);
