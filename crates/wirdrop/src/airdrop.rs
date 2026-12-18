@@ -263,6 +263,9 @@ pub fn sender_config(profile: &Profile, account: Account) -> SenderConfig {
     let mut config = SenderConfig::new(profile.name.clone(), profile.service_id.clone());
     config.model_name = profile.model.clone();
     config.account = account;
+    // owly's 20 s is too short for a person to see the prompt and tap Accept (an iPad's user
+    // accepted a 2.3 GB file at 16.9 s): the same minute we give them as a receiver.
+    config.ask_timeout = ASK_TIMEOUT;
     config
 }
 

@@ -205,6 +205,23 @@ impl Link {
         None
     }
 
+    /// Resets every open TCP connection on the in-app stack and gives the resets `grace` to go
+    /// out before the link is stopped. An OS does this for a process that exits (so on Windows
+    /// there's nothing to do); without it an iPad kept an upload we had stopped open, and took
+    /// our next connections for it. Returns how many connections were open.
+    pub async fn reset_connections(&self, grace: std::time::Duration) -> usize {
+        #[cfg(not(windows))]
+        if let Net::User(net) = &self.interface.net {
+            let open = net.abort_tcp();
+            if open > 0 {
+                tokio::time::sleep(grace).await;
+            }
+            return open;
+        }
+        let _ = grace;
+        0
+    }
+
     /// 노드를 멈추고 awdl0을 내리고 어댑터를 놓아 줍니다. 몇 초까지 막힙니다.
     pub fn stop(self) {}
 }

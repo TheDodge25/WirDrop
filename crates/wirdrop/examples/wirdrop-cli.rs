@@ -190,9 +190,26 @@ async fn main() -> io::Result<()> {
     if let Err(e) = &result {
         println!("error: {e}");
     }
+    // Whatever happens below, end within a few seconds: after a stopped upload several senders
+    // stayed running on the phone until Android force-stopped the app.
+    let code = i32::from(result.is_err());
+    std::thread::spawn(move || {
+        std::thread::sleep(SHUTDOWN_LIMIT);
+        println!("shutdown took over {} s; exiting", SHUTDOWN_LIMIT.as_secs());
+        std::process::exit(code);
+    });
+    // Tell peers that our connections are over (a reset each) while the link can still carry it.
+    let open = link.reset_connections(Duration::from_millis(500)).await;
+    if open > 0 {
+        println!("reset {open} open connection(s)");
+    }
     tokio::task::spawn_blocking(move || link.stop()).await.map_err(io::Error::other)?;
+    println!("link down");
     result
 }
+
+/// How long stopping may take before the process exits anyway.
+const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 
 fn stop_requested(args: &Args) -> bool {
     args.stop_file.as_deref().is_some_and(|p| p.exists())

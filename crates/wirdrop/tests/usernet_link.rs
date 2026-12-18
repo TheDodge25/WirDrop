@@ -1,7 +1,14 @@
 //! Two in-app stacks (src/usernet.rs, with vendor/smoltcp) joined by a simulated AWDL link: the
 //! peer on our channel 6 ms of every 16, about 14 MB/s while it is, and a run of 25 segments lost
 //! now and then, as the iPad's SACK blocks showed when the phone sent a 20 MB video. TCP has to
-//! mend each loss within a few round trips, not wait out a retransmission timeout.
+//! mend the losses and keep most of the link's speed (smoltcp 0.14 as released waited a second
+//! for each, and resent everything after it).
+//!
+//! The link takes from a stack only what it can send, as owly's node does, so packets wait in
+//! usernet's queue to the node. With that queue at 64 packets and the stack waiting for room,
+//! this test ran at 5.2 MB/s with no wait for data over 45 ms; at 4096 (as now) 4.2 MB/s with one
+//! 416 ms wait. On the phone, though, the short queue made sending 1.7 times slower (0.7.3), so
+//! the bounds below are the ones both pass.
 #![cfg(not(windows))]
 
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
@@ -114,6 +121,30 @@ async fn tcp_mends_runs_of_lost_segments_in_round_trips() {
     );
     assert_eq!(got, BYTES);
     assert!(lost >= 5 * RUN, "the link lost too little to test anything ({lost})");
-    // A retransmission timeout is at least 300 ms; mending in round trips takes tens.
-    assert!(longest < Duration::from_millis(250), "waited {} ms for data", longest.as_millis());
+    // The link's limit is PER_MS packets of 1390 bytes for 6 ms of every 16: 5.2 MB/s.
+    let limit = (PER_MS * 1390) as f64 * 1000.0 * 6.0 / 16.0;
+    assert!(BYTES as f64 / secs > 0.6 * limit, "{:.1} MB/s", BYTES as f64 / secs / 1e6);
+    assert!(longest < Duration::from_secs(1), "waited {} ms for data", longest.as_millis());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aborting_tells_the_peer_at_once() {
+    let (net_a, _, netif_a) = stack([0x02, 0, 0, 0, 0, 0x1a]);
+    let (net_b, addr_b, netif_b) = stack([0x02, 0, 0, 0, 0, 0x1b]);
+    tokio::spawn(link(netif_a, netif_b, Arc::default()));
+    let to = SocketAddr::V6(SocketAddrV6::new(addr_b, 8771, 0, 0));
+    let mut listener = net_b.tcp_bind(to).await.unwrap();
+    let (a, b) = tokio::join!(net_a.tcp_connect(to), listener.accept());
+    let mut a = a.unwrap();
+    let (mut b, from) = b.unwrap();
+    // Our end of a connection is a port in the ephemeral range, not 10001 in every run.
+    assert!(from.port() >= 49152, "port {}", from.port());
+    a.write_all(b"the start of an upload").await.unwrap();
+    let mut buf = [0u8; 64];
+    let n = b.read(&mut buf).await.unwrap();
+    assert_eq!(&buf[..n], b"the start of an upload");
+
+    assert_eq!(net_a.abort_tcp(), 1);
+    let ended = tokio::time::timeout(Duration::from_secs(2), b.read(&mut buf)).await;
+    assert!(matches!(ended, Ok(Ok(0)) | Ok(Err(_))), "the peer still thinks it's open: {ended:?}");
 }

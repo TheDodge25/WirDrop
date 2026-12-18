@@ -39,6 +39,10 @@ pub struct Neighbor {
     pub timestamp: Instant,
 }
 
+/// The IANA ephemeral port range (RFC 6335), first and last, for our end of connections.
+const EPHEMERAL_PORTS: (u16, u16) = (49152, 65535);
+const EPHEMERAL_SPAN: u64 = (EPHEMERAL_PORTS.1 - EPHEMERAL_PORTS.0) as u64 + 1;
+
 /// A config for a `Net`.
 ///
 /// This is used to configure the `Net`.
@@ -100,6 +104,11 @@ impl Net {
         config: NetConfig,
     ) -> (Net, impl Future<Output = io::Result<()>> + Send) {
         let mut buffer_device = BufferDevice::new(device.capabilities().clone());
+        // WirDrop: local ports start at a point in the ephemeral range drawn from the seed, not at
+        // 10001 in every process: a peer still holding a connection from an earlier run (one we
+        // stopped without a reset) took a new one with the same ports for the old.
+        let first_port =
+            EPHEMERAL_PORTS.0 + (config.interface_config.random_seed % EPHEMERAL_SPAN) as u16;
         let mut iface = Interface::new(config.interface_config, &mut buffer_device, Instant::now());
         let ip_addr = config.ip_addr;
         iface.update_ip_addrs(|ip_addrs| {
@@ -131,7 +140,7 @@ impl Net {
             Net {
                 reactor: Arc::new(reactor),
                 ip_addr: config.ip_addr,
-                from_port: AtomicU16::new(10001),
+                from_port: AtomicU16::new(first_port),
                 stopper,
             },
             fut,
@@ -140,8 +149,30 @@ impl Net {
     fn get_port(&self) -> u16 {
         self.from_port
             .update(Ordering::SeqCst, Ordering::SeqCst, |x| {
-                if x > 60000 { 10000 } else { x + 1 }
+                if x >= EPHEMERAL_PORTS.1 {
+                    EPHEMERAL_PORTS.0
+                } else {
+                    x + 1
+                }
             })
+    }
+
+    /// Aborts every TCP socket, each open connection sending its peer a reset, as an OS does for
+    /// a process that exits (WirDrop: before the link goes down, so a peer doesn't keep an upload
+    /// we stopped open). Returns how many connections were open.
+    pub fn abort_tcp(&self) -> usize {
+        use smoltcp::socket::{Socket, tcp::State};
+        let mut open = 0;
+        for (_, socket) in self.reactor.socket_allocator().sockets().lock().iter_mut() {
+            if let Socket::Tcp(tcp) = socket {
+                if !matches!(tcp.state(), State::Closed | State::Listen | State::TimeWait) {
+                    open += 1;
+                }
+                tcp.abort();
+            }
+        }
+        self.reactor.notify();
+        open
     }
 
     /// Creates a new TcpListener, which will be bound to the specified address.
@@ -399,6 +430,20 @@ mod tests {
             IpCidr::new(IpAddress::v4(10, 0, 0, 1), 24),
             vec![],
         )
+    }
+
+    #[tokio::test]
+    async fn local_ports_start_from_the_seed_in_the_ephemeral_range() {
+        let net = |seed| {
+            let mut config = test_config();
+            config.interface_config.random_seed = seed;
+            Net::new2(PendingDevice { caps: ip_caps() }, config).0
+        };
+        let a = net(1);
+        assert_eq!((a.get_port(), a.get_port()), (49153, 49154));
+        let b = net(EPHEMERAL_SPAN - 1);
+        assert_eq!((b.get_port(), b.get_port()), (65535, 49152));
+        assert_ne!(net(7).get_port(), net(8).get_port());
     }
 
     #[tokio::test]

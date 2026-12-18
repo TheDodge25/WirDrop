@@ -52,6 +52,7 @@ import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Test app for WirDrop on Android with a USB Wi-Fi adapter.
@@ -99,6 +100,12 @@ public class MainActivity extends Activity {
     private BluetoothLeAdvertiser advertiser;
     private AdvertiseCallback advertising;
     private volatile boolean running;
+    /**
+     * The engine process now running, whichever window of the app started it. Sharing a file
+     * from another app opens a new window, which knew nothing of a transfer the first one ran:
+     * two engines then drove the one adapter.
+     */
+    private static Process current;
     private volatile Job job = Job.HOPS;
 
     private final BroadcastReceiver permission = new BroadcastReceiver() {
@@ -469,7 +476,28 @@ public class MainActivity extends Activity {
         return out;
     }
 
+    /** Stops an engine another window left running, and waits for it to let go of the adapter. */
+    private void stopPrevious() {
+        Process old;
+        synchronized (MainActivity.class) {
+            old = current;
+        }
+        if (old == null || !old.isAlive()) return;
+        say("Stopping the transfer that is still running first...");
+        try {
+            stopFile().createNewFile();
+            // It ends by itself within seconds of the stop file (5 s at most for its shutdown).
+            if (!old.waitFor(10, TimeUnit.SECONDS)) {
+                old.destroyForcibly();
+                old.waitFor(2, TimeUnit.SECONDS);
+            }
+        } catch (Exception e) {
+            say("error: " + e);
+        }
+    }
+
     private void runJob(UsbDevice d) {
+        stopPrevious();
         UsbManager m = getSystemService(UsbManager.class);
         UsbDeviceConnection conn = m.openDevice(d);
         if (conn == null) {
@@ -504,6 +532,7 @@ public class MainActivity extends Activity {
                     // Each AirDrop connection and request, to see why a send from an iPhone fails.
                     pb.environment().put("RUST_LOG", "info,owly_airdrop::driver::receiver=debug,wirdrop::usernet=debug");
                     p = pb.start();
+                    current = p;
                 } finally {
                     Os.dup2(devnull, 0);
                     Os.close(devnull);
@@ -526,6 +555,9 @@ public class MainActivity extends Activity {
             say("error: " + e);
             if (p != null) p.destroy();
         } finally {
+            synchronized (MainActivity.class) {
+                if (current == p) current = null;
+            }
             conn.close();
             if (sending) ui.post(this::stopWake);
             if (airdrop) ui.post(() -> getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON));
