@@ -13,6 +13,8 @@
 //! --files-socket NAME (Android, Linux): the app hands us the files to send already open, on the
 //! abstract Unix socket NAME (see wirdrop::handoff), instead of copying them to paths first.
 //! --wake-external: the app sends the AirDrop BLE wake advert itself (Android has no BLE here).
+//! --air-in-flight N (Android, Linux): frames on their way to the radio at most before our data
+//! waits (LinkConfig::air_in_flight; default 128, 0 = no limit, as before 0.7.8).
 //!
 //! 옵션: --name NAME (기본: 컴퓨터 이름), --usbfwd PATH, --wintun PATH, --state DIR, --apple-id
 //! DIR|none, --channel N, --no-tx-ampdu (상대에게 Block Ack 세션과 A-MPDU 안 씀), --rx-stbc (STBC
@@ -58,6 +60,7 @@ struct Args {
     data_vht: Option<String>,
     /// The app sends the BLE wake advert itself (Android): don't try to, and knock as if we did.
     wake_external: bool,
+    air_in_flight: Option<u64>,
 }
 
 fn bad(msg: impl Into<String>) -> io::Error {
@@ -96,6 +99,7 @@ fn parse() -> io::Result<Args> {
         beamformee: false,
         data_vht: None,
         wake_external: false,
+        air_in_flight: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -124,6 +128,7 @@ fn parse() -> io::Result<Args> {
             "--data-vht" => a.data_vht = Some(value()?),
             "--wake-external" => a.wake_external = true,
             "--files-socket" => a.files_socket = Some(value()?),
+            "--air-in-flight" => a.air_in_flight = Some(value()?.parse().map_err(|_| bad("--air-in-flight N"))?),
             s if s.starts_with("--") => return Err(bad(format!("unknown option {s}"))),
             s if a.cmd.is_empty() => a.cmd = s.to_string(),
             s => a.files.push(s.into()),
@@ -171,6 +176,9 @@ async fn main() -> io::Result<()> {
     let mut config = LinkConfig::usb_in_app(&args.name, state.awdl_mac()?, &args.usbfwd);
     config.usbfwd.fd_on_stdin = args.fd_stdin;
     config.connections_file = Some(state.dir().join("tcp-connections.txt"));
+    if let Some(n) = args.air_in_flight {
+        config.air_in_flight = n;
+    }
     config.channel = args.channel;
     config.tuning.tx_ampdu = args.tx_ampdu;
     config.tuning.roam = args.roam;

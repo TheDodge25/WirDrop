@@ -42,19 +42,24 @@ const QUEUE: usize = 4096;
 /// never-waiting queue is back, with its drops counted.
 const TO_AIR: usize = 4096;
 
-/// Packets that go to the node ahead of [TO_AIR]'s: TCP resets (and [Resetter::probe]s), so a
+/// Packets that go to the node ahead of all others: TCP resets (and [Resetter::probe]s), so a
 /// stop reaches the peer at once.
-///
-/// 0.7.6 sent TCP resends this way too, with loss recovery that trusted resends to overtake
-/// what was queued ([NetConfig::tcp_resends_overtake]). A simulated link liked it (5.2 MB/s
-/// against 4.2), but on the phone a 2.3 GB upload went at about 5 MB/s against 6.9: the queue
-/// that matters there isn't this one but the 16 MB socket buffer from the node to usbfwd, so a
-/// resend still waited about a second behind megabytes, and the stack now waited for the
-/// timeout instead of resending; and a timeout that resent the whole window overflowed this
-/// lane, dropping 16,384 of our own packets.
-const FIRST: usize = 1024;
+const URGENT: usize = 1024;
 
-/// Room [Resetter::reset] waits for in the queue to the node that resets take ([FIRST]) before it
+/// With [start]'s `resends_first`, TCP resends (and a SYN or FIN sent again) go to the node ahead
+/// of [TO_AIR]'s packets, and loss recovery trusts them to overtake what was queued
+/// ([NetConfig::tcp_resends_overtake]). A simulated link liked it (5.2 MB/s against 4.2).
+///
+/// 0.7.6 did it with the node handing usbfwd everything at once: on the phone a 2.3 GB upload
+/// went at about 5 MB/s against 6.9, because the queue that mattered there was the 16 MB socket
+/// buffer from the node to usbfwd, so a resend still waited about a second behind megabytes and
+/// the stack waited for the timeout instead of resending; and a timeout that resent the whole
+/// window overflowed this lane (1024 then), dropping 16,384 of our own packets. So it is for a
+/// radio that keeps only a few frames on their way ([crate::air::UdpAir::open]), and a resend
+/// that finds this lane full queues with the rest.
+const RESENDS: usize = 4096;
+
+/// Room [Resetter::reset] waits for in the queue to the node that resets take ([URGENT]) before it
 /// resets the connections: a reset that finds the queue full is dropped like any packet.
 const RESET_ROOM: usize = 64;
 /// How long it waits for that room at most (the node takes nothing while the peer is away).
@@ -62,23 +67,26 @@ const ROOM_WAIT: Duration = Duration::from_secs(1);
 
 /// Starts a stack with our link-local address (the AWDL MAC's modified EUI-64) and returns it as
 /// owly-airdrop's Net, that address, and the node's end. Call it within a tokio runtime, which
-/// runs the stack.
-pub fn start(mac: [u8; 6], mtu: u32) -> (Net, Ipv6Addr, UserNetif) {
+/// runs the stack. `resends_first`: see [RESENDS].
+pub fn start(mac: [u8; 6], mtu: u32, resends_first: bool) -> (Net, Ipv6Addr, UserNetif) {
     let addr = MacAddr(mac).link_local();
     let (to_stack, stack_rx) = mpsc::channel(QUEUE);
     let (stack_tx, from_stack) = mpsc::channel(TO_AIR);
-    let (first_tx, first) = mpsc::channel(FIRST);
+    let (urgent_tx, urgent) = mpsc::channel(URGENT);
+    let (resends_tx, resends) = mpsc::channel(RESENDS);
     let mut caps = DeviceCapabilities::default();
     caps.medium = Medium::Ip;
     caps.max_transmission_unit = mtu as usize;
     let resetter = Resetter {
         flush: Arc::default(),
-        to_air: first_tx.downgrade(),
+        to_air: urgent_tx.downgrade(),
     };
     let device = StackEnd {
         rx: stack_rx,
         tx: stack_tx,
-        first: first_tx,
+        urgent: urgent_tx,
+        resends: resends_first.then_some(resends_tx),
+        sent: HashMap::new(),
         dropped: 0,
         caps,
     };
@@ -88,6 +96,7 @@ pub fn start(mac: [u8; 6], mtu: u32) -> (Net, Ipv6Addr, UserNetif) {
     let mut iface = IfaceConfig::new(HardwareAddress::Ip);
     iface.random_seed = random_seed();
     let mut cfg = NetConfig::new(iface, IpCidr::new(addr.into(), 64), vec![]);
+    cfg.tcp_resends_overtake = resends_first;
     // TCP windows big enough for tens of MB/s over a few ms of AWDL: smoltcp scales its window to
     // the receive buffer. Each socket, listening ones too, has its own. What we send stays in the
     // send buffer until the peer acknowledges it, so 4 MB lets new data go on while loss recovery
@@ -102,13 +111,17 @@ pub fn start(mac: [u8; 6], mtu: u32) -> (Net, Ipv6Addr, UserNetif) {
         ..BufferSize::default()
     };
     let net = tokio_smoltcp::Net::new(device, cfg);
-    tracing::info!("in-app IPv6 stack up: {addr}");
+    tracing::info!(
+        "in-app IPv6 stack up: {addr}{}",
+        if resends_first { ", TCP resends ahead of the queue" } else { "" }
+    );
     (
         Net::User(Arc::new(net)),
         addr,
         UserNetif {
             from_stack,
-            first,
+            urgent,
+            resends,
             to_stack,
             dropped: 0,
             addr,
@@ -132,8 +145,10 @@ fn random_seed() -> u64 {
 /// The node's end: what the stack sends goes to the air, what peers send goes to the stack.
 pub struct UserNetif {
     from_stack: mpsc::Receiver<Vec<u8>>,
-    /// Resends and resets, taken before [UserNetif::from_stack]'s packets.
-    first: mpsc::Receiver<Vec<u8>>,
+    /// Resets, taken before all others ([URGENT]).
+    urgent: mpsc::Receiver<Vec<u8>>,
+    /// Resends, taken before [UserNetif::from_stack]'s packets ([RESENDS]).
+    resends: mpsc::Receiver<Vec<u8>>,
     to_stack: mpsc::Sender<Vec<u8>>,
     dropped: u64,
     addr: Ipv6Addr,
@@ -385,7 +400,8 @@ impl Netif for UserNetif {
             // Nothing awaits after the packet arrives, so dropping this future loses none.
             let data = tokio::select! {
                 biased;
-                Some(data) = self.first.recv() => data,
+                Some(data) = self.urgent.recv() => data,
+                Some(data) = self.resends.recv() => data,
                 data = self.from_stack.recv() => data.ok_or_else(|| io::Error::other("the in-app stack stopped"))?,
             };
             if let Some(p) = self.outgoing(data) {
@@ -398,7 +414,7 @@ impl Netif for UserNetif {
         loop {
             let data = match self.pending.pop_front() {
                 Some(d) => d,
-                None => match self.first.try_recv() {
+                None => match self.urgent.try_recv().or_else(|_| self.resends.try_recv()) {
                     Ok(d) => d,
                     Err(_) => self.from_stack.try_recv().ok()?,
                 },
@@ -428,11 +444,14 @@ impl Netif for UserNetif {
 struct StackEnd {
     rx: mpsc::Receiver<Vec<u8>>,
     tx: mpsc::Sender<Vec<u8>>,
-    /// Resends and resets, which go ahead of [StackEnd::tx]'s packets.
-    first: mpsc::Sender<Vec<u8>>,
+    /// Resets, which go ahead of all others.
+    urgent: mpsc::Sender<Vec<u8>>,
+    /// Resends, which go ahead of [StackEnd::tx]'s packets, if they do ([RESENDS]).
+    resends: Option<mpsc::Sender<Vec<u8>>>,
     /// The end of the furthest data sent on each connection (by our port and theirs), to tell
     /// resends.
-    /// Packets the node had no room for ([TO_AIR] or [FIRST] full).
+    sent: HashMap<(u16, u16), u32>,
+    /// Packets the node had no room for ([TO_AIR], [URGENT] or [RESENDS] full).
     dropped: u64,
     caps: DeviceCapabilities,
 }
@@ -453,10 +472,23 @@ impl Sink<Vec<u8>> for StackEnd {
     }
 
     fn start_send(mut self: Pin<&mut Self>, p: Vec<u8>) -> io::Result<()> {
-        let first = tcp_flags(&p).is_some_and(|f| f & RST != 0);
-        let tx = if first { &self.first } else { &self.tx };
+        let this = &mut *self;
+        let reset = tcp_flags(&p).is_some_and(|f| f & RST != 0);
+        let sent = if reset {
+            this.sent.remove(&tcp_ports(&p));
+            this.urgent.try_send(p)
+        } else {
+            match &this.resends {
+                Some(ahead) if resend(&mut this.sent, &p) => match ahead.try_send(p) {
+                    // Behind the rest, then.
+                    Err(mpsc::error::TrySendError::Full(p)) => this.tx.try_send(p),
+                    r => r,
+                },
+                _ => this.tx.try_send(p),
+            }
+        };
         // The node behind: drop, as a full interface queue would; TCP resends.
-        if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(p) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = sent {
             self.dropped += 1;
             if self.dropped.is_power_of_two() {
                 tracing::warn!("AWDL node behind: {} packets from the in-app stack dropped", self.dropped);
@@ -483,6 +515,8 @@ impl AsyncDevice for StackEnd {
 const ICMPV6: u8 = 58;
 const TCP: u8 = 6;
 /// The bits of a TCP header's flags byte.
+const FIN: u8 = 0x01;
+const SYN: u8 = 0x02;
 const RST: u8 = 0x04;
 const ACK: u8 = 0x10;
 const UDP: u8 = 17;
@@ -492,6 +526,46 @@ const NA: u8 = 136;
 /// The flags of `ip`'s TCP header, if it is a TCP segment (smoltcp adds no extension headers).
 fn tcp_flags(ip: &[u8]) -> Option<u8> {
     (ip.len() >= 40 + 20 && ip[0] >> 4 == 6 && ip[6] == TCP).then(|| ip[40 + 13])
+}
+
+/// A TCP segment's ports, ours then theirs.
+fn tcp_ports(ip: &[u8]) -> (u16, u16) {
+    let tcp = &ip[40..];
+    (u16::from_be_bytes([tcp[0], tcp[1]]), u16::from_be_bytes([tcp[2], tcp[3]]))
+}
+
+/// Whether `ip` is a TCP segment that sends data again, or a SYN or FIN already sent, by `sent`
+/// (the end of the furthest each connection sent), which it updates.
+fn resend(sent: &mut HashMap<(u16, u16), u32>, ip: &[u8]) -> bool {
+    let Some(fl) = tcp_flags(ip) else { return false };
+    let tcp = &ip[40..];
+    let len = tcp.len().saturating_sub(usize::from(tcp[12] >> 4) * 4) as u32;
+    let syn_fin = u32::from(fl & (SYN | FIN) != 0);
+    if len == 0 && syn_fin == 0 {
+        return false;
+    }
+    let ports = tcp_ports(ip);
+    let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+    let end = seq.wrapping_add(len).wrapping_add(syn_fin);
+    if fl & SYN != 0 && sent.get(&ports) != Some(&end) {
+        // A new connection on these ports (or the first SYN): it starts afresh.
+        if sent.len() >= 1024 {
+            sent.clear();
+        }
+        sent.insert(ports, end);
+        return false;
+    }
+    match sent.get_mut(&ports) {
+        Some(e) if (end.wrapping_sub(*e) as i32) <= 0 => true,
+        Some(e) => {
+            *e = end;
+            false
+        }
+        None => {
+            sent.insert(ports, end);
+            false
+        }
+    }
 }
 
 /// Our answer to a Neighbor Solicitation for `addr` (RFC 4861 7.2.4), if `ip` is one: solicited
@@ -963,12 +1037,14 @@ mod tests {
     fn packets_the_node_has_no_room_for_are_counted() {
         use futures::task::noop_waker;
         let (tx, mut from_stack) = mpsc::channel(2);
-        let (first, _first_rx) = mpsc::channel(2);
+        let (urgent, _urgent_rx) = mpsc::channel(2);
         let (_to_stack, rx) = mpsc::channel(2);
         let mut end = StackEnd {
             rx,
             tx,
-            first,
+            urgent,
+            resends: None,
+            sent: HashMap::new(),
             dropped: 0,
             caps: DeviceCapabilities::default(),
         };
@@ -988,29 +1064,88 @@ mod tests {
         assert_eq!(end.dropped, 1);
     }
 
-    #[test]
-    fn only_resets_go_first() {
-        let ours = MacAddr(OURS).link_local();
-        let theirs = MacAddr(THEIRS).link_local();
-        let seg = |seq, flags, len| tcp(ours, theirs, (50000, 8770), seq, flags, len);
-        let (tx, mut normal) = mpsc::channel(8);
-        let (first, mut ahead) = mpsc::channel(8);
+    /// A stack's end with lanes of `room` packets, resends ahead or not, and their receivers:
+    /// the rest, resets, resends.
+    #[allow(clippy::type_complexity)]
+    fn lanes(room: usize, resends_first: bool) -> (StackEnd, mpsc::Receiver<Vec<u8>>, mpsc::Receiver<Vec<u8>>, mpsc::Receiver<Vec<u8>>) {
+        let (tx, normal) = mpsc::channel(room);
+        let (urgent, resets) = mpsc::channel(room);
+        let (resends, ahead) = mpsc::channel(room);
         let (_to_stack, rx) = mpsc::channel(2);
-        let mut end = StackEnd {
+        let end = StackEnd {
             rx,
             tx,
-            first,
+            urgent,
+            resends: resends_first.then_some(resends),
+            sent: HashMap::new(),
             dropped: 0,
             caps: DeviceCapabilities::default(),
         };
-        let mut end = Pin::new(&mut end);
-        for p in [seg(101, 0x18, 1000), seg(101, 0x10, 1000), seg(1101, RST | 0x10, 0)] {
-            end.as_mut().start_send(p).unwrap();
+        (end, normal, resets, ahead)
+    }
+
+    #[test]
+    fn only_resets_go_first_unless_resends_do() {
+        let ours = MacAddr(OURS).link_local();
+        let theirs = MacAddr(THEIRS).link_local();
+        let seg = |seq, flags, len| tcp(ours, theirs, (50000, 8770), seq, flags, len);
+        for resends_first in [false, true] {
+            let (mut end, mut normal, mut resets, mut ahead) = lanes(8, resends_first);
+            let mut end = Pin::new(&mut end);
+            for p in [seg(101, 0x18, 1000), seg(101, 0x10, 1000), seg(1101, RST | 0x10, 0)] {
+                end.as_mut().start_send(p).unwrap();
+            }
+            assert_eq!(resets.try_recv().map(|p| tcp_flags(&p)), Ok(Some(RST | 0x10)));
+            assert!(resets.try_recv().is_err());
+            assert!(normal.try_recv().is_ok());
+            if resends_first {
+                assert!(ahead.try_recv().is_ok());
+                assert!(normal.try_recv().is_err());
+            } else {
+                // The resend waits its turn behind the data: see [RESENDS].
+                assert!(normal.try_recv().is_ok());
+                assert!(ahead.try_recv().is_err());
+            }
         }
-        assert_eq!(ahead.try_recv().map(|p| tcp_flags(&p)), Ok(Some(RST | 0x10)));
-        assert!(ahead.try_recv().is_err());
-        // The resend waits its turn behind the data: see [FIRST].
-        assert!(normal.try_recv().is_ok() && normal.try_recv().is_ok());
+    }
+
+    #[test]
+    fn a_resend_that_finds_its_lane_full_queues_with_the_rest() {
+        let ours = MacAddr(OURS).link_local();
+        let theirs = MacAddr(THEIRS).link_local();
+        let seg = |seq, flags, len| tcp(ours, theirs, (50000, 8770), seq, flags, len);
+        let (mut end, mut normal, _resets, mut ahead) = lanes(2, true);
+        let mut end = Pin::new(&mut end);
+        end.as_mut().start_send(seg(101, 0x18, 3000)).unwrap();
+        for seq in [101, 1101, 2101] {
+            end.as_mut().start_send(seg(seq, 0x10, 1000)).unwrap();
+        }
+        assert_eq!(end.dropped, 0);
+        assert!(ahead.try_recv().is_ok() && ahead.try_recv().is_ok() && ahead.try_recv().is_err());
+        assert!(normal.try_recv().is_ok() && normal.try_recv().is_ok() && normal.try_recv().is_err());
+    }
+
+    #[test]
+    fn resends_are_told_by_how_far_each_connection_sent() {
+        let ours = MacAddr(OURS).link_local();
+        let theirs = MacAddr(THEIRS).link_local();
+        let seg = |seq, flags, len| tcp(ours, theirs, (50000, 8770), seq, flags, len);
+        let mut sent = HashMap::new();
+        let mut again = |p: Vec<u8>| resend(&mut sent, &p);
+        assert!(!again(seg(100, SYN, 0)));
+        assert!(again(seg(100, SYN, 0)), "the SYN again");
+        assert!(!again(seg(101, 0x10, 0)), "a bare ACK is never a resend");
+        assert!(!again(seg(101, 0x18, 1000)));
+        assert!(!again(seg(1101, 0x10, 1000)));
+        assert!(again(seg(101, 0x10, 1000)), "the first segment again");
+        assert!(again(seg(601, 0x10, 500)), "part of it");
+        assert!(!again(seg(2101, 0x11, 0)), "the FIN");
+        assert!(again(seg(2101, 0x11, 0)), "the FIN again");
+        // A new connection on the same ports starts afresh.
+        assert!(!again(seg(7, SYN, 0)));
+        assert!(!again(seg(8, 0x10, 100)));
+        // Not TCP.
+        assert!(!again(vec![0x60; 48]));
     }
 
     #[test]

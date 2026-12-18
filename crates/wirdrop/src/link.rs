@@ -21,6 +21,11 @@ use crate::usbfwd::{Usbfwd, UsbfwdOptions};
 #[cfg(not(windows))]
 const MTU: u32 = 1450;
 
+/// [LinkConfig::air_in_flight] for the in-app stack: four of usbfwd's USB batches (32 frames),
+/// about 180 KB, or 25 ms at 7 MB/s, where a TCP resend waited about a second behind 16 MB.
+#[cfg(not(windows))]
+pub const AIR_IN_FLIGHT: u64 = 128;
+
 #[derive(Debug, Clone)]
 pub struct LinkConfig {
     /// 상대에게 보이는 AWDL 호스트 이름.
@@ -42,6 +47,11 @@ pub struct LinkConfig {
     /// sending to otherwise ignored our next requests): see
     /// [crate::usernet::Resetter::close_leftovers]. Kept in the state folder.
     pub connections_file: Option<PathBuf>,
+    /// Unicast data waits in the node while this many frames are on their way to usbfwd's radio
+    /// (0: the node hands usbfwd all it has, and it waits in usbfwd's socket buffer). See
+    /// [UdpAir::open]. With a limit the in-app stack also sends TCP resends ahead of the data it
+    /// queued, which then waits there instead ([crate::usernet::start]).
+    pub air_in_flight: u64,
 }
 
 impl LinkConfig {
@@ -60,6 +70,7 @@ impl LinkConfig {
             #[cfg(not(windows))]
             mtu: MTU,
             connections_file: None,
+            air_in_flight: 0,
         }
     }
 
@@ -68,7 +79,10 @@ impl LinkConfig {
     /// a TCP/IP stack in this process, so nothing needs root or a VPN.
     #[cfg(not(windows))]
     pub fn usb_in_app(name: impl Into<String>, mac: [u8; 6], usbfwd_exe: impl Into<PathBuf>) -> Self {
-        LinkConfig::usb(name, mac, usbfwd_exe, PathBuf::new())
+        LinkConfig {
+            air_in_flight: AIR_IN_FLIGHT,
+            ..LinkConfig::usb(name, mac, usbfwd_exe, PathBuf::new())
+        }
     }
 }
 
@@ -152,7 +166,7 @@ impl Link {
         #[cfg(not(windows))]
         let (netif, usbfwd, interface, resets, resets_tx) = {
             let usbfwd = Usbfwd::start(&usb, cfg.mac, cfg.channel)?;
-            let (net, addr, netif) = crate::usernet::start(cfg.mac, cfg.mtu);
+            let (net, addr, netif) = crate::usernet::start(cfg.mac, cfg.mtu, cfg.air_in_flight > 0);
             resetter = netif.resetter();
             keeper = match (&net, cfg.connections_file.clone()) {
                 (Net::User(user), Some(path)) => {
@@ -175,6 +189,7 @@ impl Link {
         let air = UdpAir::open(
             SocketAddr::from(([127, 0, 0, 1], usb.host_port)),
             SocketAddr::from(([127, 0, 0, 1], usb.radio_port)),
+            cfg.air_in_flight,
         )?;
         let (peers_tx, peers) = watch::channel(Vec::new());
         let node = driver::spawn(

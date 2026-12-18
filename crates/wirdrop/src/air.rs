@@ -13,13 +13,18 @@
 //! 데이터그램으로 (받기 1.26 GB에 프레임마다 시스템 호출과 스레드 깨우기가 양쪽에 수십만 번이었습니다).
 //!
 //! 호스트 → 무선 3, 채널, 0, 0은 무선을 같은 80 MHz 안의 그 주 채널로 옮깁니다 (그 전에 보낸 프레임 뒤에).
+//!
+//! Radio → host 4, 0, 0, 0, then a u64 LE: how many of our frames usbfwd has handed to the radio so
+//! far ([TAKEN_REPORT]). With it the host keeps at most [UdpAir::open]'s `in_flight` frames on their
+//! way: what it sent faster than the air carries waited in usbfwd's socket buffer (megabytes, about
+//! a second on the phone), where nothing could go ahead of it, a TCP resend included.
 use std::collections::VecDeque;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::time::{Duration, Instant};
 
 use owly_awdl::driver::{Air, Received};
@@ -32,6 +37,34 @@ use tokio::sync::mpsc;
 const SOCK_BUF: i32 = 8 << 20;
 /// 호스트 → 무선 데이터그램 하나에 담는 바이트 (UDP 한도 65507 아래).
 const OUT_MAX: usize = 60_000;
+/// The first byte of usbfwd's count of the frames it took (see the module's notes).
+const TAKEN_REPORT: u8 = 4;
+/// usbfwd says its count at least every 50 ms; quiet this long, it isn't counting on, and frames
+/// go without waiting for it.
+const SILENT: Duration = Duration::from_millis(500);
+
+/// What usbfwd last said it took ([TAKEN_REPORT]).
+#[derive(Default)]
+struct Taken {
+    frames: AtomicU64,
+    /// Reports heard. None (an older usbfwd) sends every frame at once, as before.
+    reports: AtomicU64,
+    /// Times its count went back (a new usbfwd): our count starts again.
+    restarts: AtomicU64,
+    /// When the last report came, in µs since [UdpAir::born].
+    heard_us: AtomicU64,
+}
+
+impl Taken {
+    fn heard(&self, frames: u64, at_us: u64) {
+        if frames < self.frames.load(Relaxed) {
+            self.restarts.fetch_add(1, Relaxed);
+        }
+        self.frames.store(frames, Relaxed);
+        self.heard_us.store(at_us, Relaxed);
+        self.reports.fetch_add(1, Release);
+    }
+}
 
 pub struct UdpAir {
     rx: mpsc::Receiver<Vec<Received>>,
@@ -44,11 +77,24 @@ pub struct UdpAir {
     stop: Arc<AtomicBool>,
     got: Arc<AtomicU64>,
     dropped: Arc<AtomicU64>,
+    /// Unicast data waits while this many frames are on their way to the radio (0: never).
+    in_flight: u64,
+    taken: Arc<Taken>,
+    /// Frames handed to usbfwd (each counts as one of its records).
+    sent: u64,
+    /// [Taken::restarts] as last seen.
+    restarts: u64,
+    born: Instant,
+    /// Frames given back to wait for room, and whether usbfwd went quiet while some waited.
+    refused: u64,
+    unheard: bool,
 }
 
 impl UdpAir {
-    /// local에서 peer의 중계기를 기다립니다.
-    pub fn open(local: SocketAddr, peer: SocketAddr) -> io::Result<UdpAir> {
+    /// local에서 peer의 중계기를 기다립니다. Unicast data waits (in the node, which keeps it for its
+    /// peer's next slot) while `in_flight` frames are on their way to the radio, once usbfwd says how
+    /// many it took; 0 sends every frame at once.
+    pub fn open(local: SocketAddr, peer: SocketAddr, in_flight: u64) -> io::Result<UdpAir> {
         let sock = UdpSocket::bind(local)?;
         let (before, after) = tune(&sock);
         tracing::info!("UDP radio: socket buffer {} KB -> {} KB", before / 1024, after / 1024);
@@ -57,7 +103,10 @@ impl UdpAir {
         let stop = Arc::new(AtomicBool::new(false));
         let got = Arc::new(AtomicU64::new(0));
         let dropped = Arc::new(AtomicU64::new(0));
+        let taken = Arc::new(Taken::default());
+        let born = Instant::now();
         let (reader, stopped, n_got, n_dropped) = (sock.try_clone()?, stop.clone(), got.clone(), dropped.clone());
+        let told = taken.clone();
         std::thread::Builder::new().name("udp-air-rx".into()).spawn(move || {
             let mut buf = vec![0u8; 65536];
             while !stopped.load(Relaxed) {
@@ -69,6 +118,10 @@ impl UdpAir {
                 let mut batch = Vec::new();
                 while let Ok((n, _)) = reader.recv_from(&mut buf) {
                     let at = Instant::now();
+                    if n == 12 && buf[0] == TAKEN_REPORT {
+                        let frames = u64::from_le_bytes(buf[4..12].try_into().unwrap());
+                        told.heard(frames, at.duration_since(born).as_micros() as u64);
+                    }
                     let mut off = 0;
                     while off + 4 <= n && buf[off] == 1 {
                         let len = u16::from_le_bytes([buf[off + 2], buf[off + 3]]) as usize;
@@ -110,7 +163,44 @@ impl UdpAir {
             stop,
             got,
             dropped,
+            in_flight,
+            taken,
+            sent: 0,
+            restarts: 0,
+            born,
+            refused: 0,
+            unheard: false,
         })
+    }
+
+    /// Whether `frame` waits for room: unicast data while [UdpAir::in_flight] frames are on their
+    /// way. Action frames (built for the moment they go) and multicast never do: the node drops
+    /// those the radio gives back.
+    fn radio_full(&mut self, frame: &Frame) -> bool {
+        if self.in_flight == 0 || frame.is_action() || frame.to.is_multicast() {
+            return false;
+        }
+        let t = &self.taken;
+        if t.reports.load(Acquire) == 0 {
+            return false;
+        }
+        let restarts = t.restarts.load(Relaxed);
+        if restarts != self.restarts {
+            self.restarts = restarts;
+            self.sent = t.frames.load(Relaxed);
+        }
+        if self.sent.saturating_sub(t.frames.load(Relaxed)) < self.in_flight {
+            return false;
+        }
+        let quiet = (self.born.elapsed().as_micros() as u64).saturating_sub(t.heard_us.load(Relaxed));
+        if quiet > SILENT.as_micros() as u64 {
+            if !self.unheard {
+                self.unheard = true;
+                tracing::warn!("usbfwd stopped saying what it took: sending without waiting for room");
+            }
+            return false;
+        }
+        true
     }
 }
 
@@ -244,6 +334,11 @@ impl Air for UdpAir {
     }
 
     fn send(&mut self, frame: Frame) -> Result<(), Frame> {
+        if self.radio_full(&frame) {
+            self.refused += 1;
+            return Err(frame);
+        }
+        self.sent += 1;
         let rate = match frame.rate {
             TxRate::Legacy(r) => r,
             TxRate::Ht { mcs, .. } => 0x80 | (mcs & 0x7f),
@@ -283,9 +378,102 @@ impl Drop for UdpAir {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
         tracing::info!(
-            "UDP radio closed ({} frames in, {} dropped with the queue full)",
+            "UDP radio closed ({} frames in, {} dropped with the queue full; {} out, given back {} times to wait for room, {})",
             self.got.load(Relaxed),
-            self.dropped.load(Relaxed)
+            self.dropped.load(Relaxed),
+            self.sent,
+            self.refused,
+            match (self.in_flight, self.taken.reports.load(Relaxed)) {
+                (0, _) => "no limit".to_string(),
+                (n, 0) => format!("up to {n} on their way, but usbfwd said nothing of what it took"),
+                (n, r) => format!("up to {n} on their way, {r} reports from usbfwd"),
+            }
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use owly_awdl::MacAddr;
+
+    fn frame(to: [u8; 6], fc: u8) -> Frame {
+        let mut bytes = vec![0u8; 100];
+        bytes[0] = fc;
+        bytes[4..10].copy_from_slice(&to);
+        Frame {
+            bytes,
+            to: MacAddr(to),
+            rate: TxRate::Legacy(12),
+            no_ack: false,
+        }
+    }
+
+    const PEER: [u8; 6] = [0x02, 0, 0, 0, 0, 1];
+    const ALL: [u8; 6] = [0xff; 6];
+    const DATA: u8 = 0x88;
+    const ACTION: u8 = 0xd0;
+
+    /// usbfwd's side: says it took `frames`, and waits until the radio heard it.
+    fn report(usbfwd: &UdpSocket, host: SocketAddr, air: &UdpAir, frames: u64) {
+        let before = air.taken.reports.load(Relaxed);
+        let mut m = [0u8; 12];
+        m[0] = TAKEN_REPORT;
+        m[4..].copy_from_slice(&frames.to_le_bytes());
+        usbfwd.send_to(&m, host).unwrap();
+        let start = Instant::now();
+        while air.taken.reports.load(Relaxed) == before {
+            assert!(start.elapsed() < Duration::from_secs(2), "the report never arrived");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn unicast_data_waits_while_frames_are_on_their_way() {
+        let usbfwd = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut air = UdpAir::open("127.0.0.1:0".parse().unwrap(), usbfwd.local_addr().unwrap(), 4).unwrap();
+        let mut hello = [0u8; 16];
+        let (_, host) = usbfwd.recv_from(&mut hello).unwrap();
+
+        // Until usbfwd says what it took (an older one never does), nothing waits.
+        for _ in 0..6 {
+            assert!(air.send(frame(PEER, DATA)).is_ok());
+        }
+        report(&usbfwd, host, &air, 1);
+        assert!(air.send(frame(PEER, DATA)).is_err(), "5 on their way");
+        assert!(air.send(frame(ALL, DATA)).is_ok(), "multicast never waits");
+        assert!(air.send(frame(PEER, ACTION)).is_ok(), "nor do action frames");
+        assert_eq!(air.sent, 8);
+
+        report(&usbfwd, host, &air, 8);
+        for _ in 0..4 {
+            assert!(air.send(frame(PEER, DATA)).is_ok());
+        }
+        assert!(air.send(frame(PEER, DATA)).is_err());
+
+        // A new usbfwd counts from 0: we count again from what it says.
+        report(&usbfwd, host, &air, 2);
+        assert!(air.send(frame(PEER, DATA)).is_ok());
+        assert_eq!(air.refused, 2);
+
+        // One that goes quiet isn't waited for.
+        for _ in 0..3 {
+            assert!(air.send(frame(PEER, DATA)).is_ok());
+        }
+        assert!(air.send(frame(PEER, DATA)).is_err());
+        std::thread::sleep(SILENT + Duration::from_millis(100));
+        assert!(air.send(frame(PEER, DATA)).is_ok());
+    }
+
+    #[test]
+    fn no_limit_never_waits() {
+        let usbfwd = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut air = UdpAir::open("127.0.0.1:0".parse().unwrap(), usbfwd.local_addr().unwrap(), 0).unwrap();
+        let mut hello = [0u8; 16];
+        let (_, host) = usbfwd.recv_from(&mut hello).unwrap();
+        report(&usbfwd, host, &air, 0);
+        for _ in 0..1000 {
+            assert!(air.send(frame(PEER, DATA)).is_ok());
+        }
     }
 }

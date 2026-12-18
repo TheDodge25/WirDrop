@@ -4,19 +4,25 @@
 //! mend the losses and keep most of the link's speed (smoltcp 0.14 as released waited a second
 //! for each, and resent everything after it).
 //!
-//! The link takes from a stack only what it can send, so packets wait in usernet's queue to the
-//! node: up to 4096, about 400 ms here. Resends that wait behind them too outlast the
-//! retransmission timeout, which then resends everything unacknowledged: 4.2 to 4.7 MB/s, with
-//! a wait for data of 410 to 430 ms.
+//! The plain link takes from a stack only what it can send, so packets wait in usernet's queue to
+//! the node: up to 4096, about 400 ms here. Resends that wait behind them too outlast the
+//! retransmission timeout, which then resends everything unacknowledged: 4.2 to 4.8 MB/s, with a
+//! wait for data of 410 to 430 ms. Sending resends ahead of that queue, with loss recovery that
+//! trusts them to overtake (smoltcp's `set_resends_overtake`), made 5.1 to 5.3 MB/s with waits
+//! of 14 to 31 ms.
 //!
-//! Here, sending resends ahead of that queue with loss recovery that trusts them to overtake
-//! (smoltcp's `set_resends_overtake`) made 5.1 to 5.3 MB/s with no wait over 31 ms in most
-//! runs. On the phone it was slower (0.7.6: about 5 MB/s against 6.9), because the phone's deep
-//! queue is elsewhere: the node takes packets whenever it has room for 128 and hands them to
-//! usbfwd through a 16 MB socket buffer, so a resend still waits about a second. This model
-//! leaves that queue out; it holds until the queue is where the stack can see it.
+//! On the phone that was slower (0.7.6: about 5 MB/s against 6.9), because the deep queue there
+//! was elsewhere: the node takes packets whenever it has room for 128 and handed them to usbfwd
+//! through a 16 MB socket buffer, so a resend still waited about a second. [phone_link] models
+//! that path. With usbfwd's socket as deep as it was, resends behind the data (0.7.7) made 4.6 to
+//! 4.8 MB/s with about 1,000 segments sent twice and waits of 410 to 450 ms; with a few frames in
+//! it ([wirdrop::link::AIR_IN_FLIGHT]: 64 to 256) and resends ahead, 5.2 MB/s, 200 sent again
+//! (those lost) and waits of 60 to 110 ms. The model sends what waits in usbfwd's socket only
+//! while the peer is on our channel; on the phone, what waited a second went out whenever it
+//! came up.
 #![cfg(not(windows))]
 
+use std::collections::VecDeque;
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -34,9 +40,14 @@ const PER_MS: usize = 10;
 /// After this many data packets from the sender, the next `RUN` are lost.
 const EVERY: u64 = 1500;
 const RUN: u64 = 25;
+/// Packets owly's node holds for the air (its UNICAST_QUEUE): it takes from the stack whenever it
+/// has room, peer on our channel or not.
+const NODE: usize = 128;
+/// usbfwd's socket buffer without a limit: 16 MB of 1.4 KB frames.
+const DEEP: usize = 11_000;
 
-fn stack(mac: [u8; 6]) -> (Arc<tokio_smoltcp::Net>, Ipv6Addr, UserNetif) {
-    let (net, addr, netif) = wirdrop::usernet::start(mac, 1450);
+fn stack(mac: [u8; 6], resends_first: bool) -> (Arc<tokio_smoltcp::Net>, Ipv6Addr, UserNetif) {
+    let (net, addr, netif) = wirdrop::usernet::start(mac, 1450, resends_first);
     let Net::User(net) = net else {
         unreachable!("usernet gives a user stack")
     };
@@ -46,18 +57,35 @@ fn stack(mac: [u8; 6]) -> (Arc<tokio_smoltcp::Net>, Ipv6Addr, UserNetif) {
 /// Moves packets between the two stacks as the AWDL node would: only while the peer is on our
 /// channel, a few each millisecond, and taking from a stack only what it can send (so a stack
 /// that sends faster waits, as it does for owly's queue).
-async fn link(mut a: UserNetif, mut b: UserNetif, lost: Arc<AtomicU64>) {
+async fn link(a: UserNetif, b: UserNetif, lost: Arc<AtomicU64>) {
+    phone_link(a, b, 0, lost).await
+}
+
+/// As [link], with the phone's path from `a`: the node holds up to [NODE] packets, and while the
+/// peer is on our channel hands them to usbfwd's socket buffer, up to `socket` frames (none: the
+/// link takes only what it sends), which the air empties.
+async fn phone_link(mut a: UserNetif, mut b: UserNetif, socket: usize, lost: Arc<AtomicU64>) {
     let start = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_millis(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let (mut data, mut dropping) = (0u64, 0u64);
+    let (mut node, mut usbfwd) = (VecDeque::new(), VecDeque::new());
     loop {
         tick.tick().await;
+        while socket > 0 && node.len() < NODE {
+            let Some(p) = a.try_recv() else { break };
+            node.push_back(p);
+        }
         if start.elapsed().as_millis() % 16 >= 6 {
             continue;
         }
+        while usbfwd.len() < socket {
+            let Some(p) = node.pop_front() else { break };
+            usbfwd.push_back(p);
+        }
         for _ in 0..PER_MS {
-            let Some(p) = a.try_recv() else { break };
+            let next = if socket > 0 { usbfwd.pop_front() } else { a.try_recv() };
+            let Some(p) = next else { break };
             if p.data.len() > 1000 {
                 data += 1;
                 if data.is_multiple_of(EVERY) {
@@ -78,14 +106,15 @@ async fn link(mut a: UserNetif, mut b: UserNetif, lost: Arc<AtomicU64>) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tcp_mends_runs_of_lost_segments_in_round_trips() {
-    let (net_a, _, netif_a) = stack([0x02, 0, 0, 0, 0, 0x0a]);
-    let (net_b, addr_b, netif_b) = stack([0x02, 0, 0, 0, 0, 0x0b]);
+/// An upload of [BYTES] over [phone_link]: its speed in MB/s, the longest wait for data, and the
+/// segments lost.
+async fn upload(socket: usize, resends_first: bool, port: u16) -> (f64, Duration, u64) {
+    let (net_a, _, netif_a) = stack([0x02, 0, 0, 0, port as u8, 0x0a], resends_first);
+    let (net_b, addr_b, netif_b) = stack([0x02, 0, 0, 0, port as u8, 0x0b], resends_first);
     let lost = Arc::new(AtomicU64::new(0));
-    tokio::spawn(link(netif_a, netif_b, lost.clone()));
+    let link = tokio::spawn(phone_link(netif_a, netif_b, socket, lost.clone()));
 
-    let to = SocketAddr::V6(SocketAddrV6::new(addr_b, 8770, 0, 0));
+    let to = SocketAddr::V6(SocketAddrV6::new(addr_b, port, 0, 0));
     let mut listener = net_b.tcp_bind(to).await.unwrap();
     let sender = tokio::spawn(async move {
         let mut s = net_a.tcp_connect(to).await.unwrap();
@@ -116,27 +145,58 @@ async fn tcp_mends_runs_of_lost_segments_in_round_trips() {
         longest = longest.max(last.elapsed());
         last = Instant::now();
     }
-    let secs = start.elapsed().as_secs_f64();
+    // To the last byte, not the FIN after it: smoltcp, unlike an iPad, drops a FIN that comes
+    // before a resend it waits for, and sends it again only at its timeout (300 ms).
+    let secs = last.duration_since(start).as_secs_f64();
     sender.abort();
-    let lost = lost.load(Relaxed);
+    link.abort();
+    assert_eq!(got, BYTES);
+    let (speed, lost) = (BYTES as f64 / secs / 1e6, lost.load(Relaxed));
     println!(
-        "{} MB in {secs:.2} s ({:.1} MB/s), {lost} segments lost in runs of {RUN}, longest wait for data {} ms",
+        "socket {socket}, resends first {resends_first}: {} MB in {secs:.2} s ({speed:.1} MB/s), {lost} segments lost in runs of {RUN}, longest wait for data {} ms",
         BYTES >> 20,
-        BYTES as f64 / secs / 1e6,
         longest.as_millis()
     );
-    assert_eq!(got, BYTES);
     assert!(lost >= 5 * RUN, "the link lost too little to test anything ({lost})");
-    // The link's limit is PER_MS packets of 1390 bytes for 6 ms of every 16: 5.2 MB/s.
-    let limit = (PER_MS * 1390) as f64 * 1000.0 * 6.0 / 16.0;
-    assert!(BYTES as f64 / secs > 0.6 * limit, "{:.1} MB/s", BYTES as f64 / secs / 1e6);
+    (speed, longest, lost)
+}
+
+/// The link's limit: PER_MS packets of 1390 bytes for 6 ms of every 16, 5.2 MB/s.
+fn limit() -> f64 {
+    (PER_MS * 1390) as f64 * 1000.0 * 6.0 / 16.0 / 1e6
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tcp_mends_runs_of_lost_segments_in_round_trips() {
+    let (speed, longest, _) = upload(0, true, 8770).await;
+    assert!(speed > 0.6 * limit(), "{speed:.1} MB/s");
     assert!(longest < Duration::from_secs(1), "waited {} ms for data", longest.as_millis());
+}
+
+/// The phone's path as 0.7.7 had it (usbfwd's socket buffer 16 MB deep, resends behind the
+/// data) and with [AIR_IN_FLIGHT] (a few frames in it, resends ahead of the stack's queue): the
+/// wait for a resend goes from about 400 ms to under 100.
+///
+/// [AIR_IN_FLIGHT]: wirdrop::link::AIR_IN_FLIGHT
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_queue_to_the_radio_lets_resends_through() {
+    let in_flight = wirdrop::link::AIR_IN_FLIGHT as usize;
+    let (deep, deep_wait, _) = upload(DEEP, false, 8774).await;
+    let (kept, kept_wait, _) = upload(in_flight, true, 8775).await;
+    assert!(kept > 0.6 * limit(), "{kept:.1} MB/s");
+    assert!(kept > 0.95 * deep, "{kept:.1} MB/s with a limit, {deep:.1} without");
+    assert!(
+        kept_wait * 2 < deep_wait,
+        "waited {} ms for data with a limit, {} without",
+        kept_wait.as_millis(),
+        deep_wait.as_millis()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn aborting_tells_the_peer_at_once() {
-    let (net_a, _, netif_a) = stack([0x02, 0, 0, 0, 0, 0x1a]);
-    let (net_b, addr_b, netif_b) = stack([0x02, 0, 0, 0, 0, 0x1b]);
+    let (net_a, _, netif_a) = stack([0x02, 0, 0, 0, 0, 0x1a], true);
+    let (net_b, addr_b, netif_b) = stack([0x02, 0, 0, 0, 0, 0x1b], true);
     tokio::spawn(link(netif_a, netif_b, Arc::default()));
     let to = SocketAddr::V6(SocketAddrV6::new(addr_b, 8771, 0, 0));
     let mut listener = net_b.tcp_bind(to).await.unwrap();
@@ -161,8 +221,8 @@ async fn aborting_tells_the_peer_at_once() {
 /// iPad on the phone) may first answer with an ACK, which the stack answers with an exact reset.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resets_go_out_ahead_of_a_queued_upload() {
-    let (net_a, _, netif_a) = stack([0x02, 0, 0, 0, 0, 0x2a]);
-    let (net_b, addr_b, netif_b) = stack([0x02, 0, 0, 0, 0, 0x2b]);
+    let (net_a, _, netif_a) = stack([0x02, 0, 0, 0, 0, 0x2a], true);
+    let (net_b, addr_b, netif_b) = stack([0x02, 0, 0, 0, 0, 0x2b], true);
     let resetter = netif_a.resetter();
     tokio::spawn(link(netif_a, netif_b, Arc::default()));
     let to = SocketAddr::V6(SocketAddrV6::new(addr_b, 8772, 0, 0));
@@ -216,8 +276,8 @@ async fn plain_link(mut a: UserNetif, mut b: UserNetif, stop: Arc<AtomicBool>) -
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_next_run_closes_what_a_crash_left_open() {
     const A: [u8; 6] = [0x02, 0, 0, 0, 0, 0x3a];
-    let (net_a, addr_a, netif_a) = stack(A);
-    let (net_b, addr_b, netif_b) = stack([0x02, 0, 0, 0, 0, 0x3b]);
+    let (net_a, addr_a, netif_a) = stack(A, true);
+    let (net_b, addr_b, netif_b) = stack([0x02, 0, 0, 0, 0, 0x3b], true);
     let stop = Arc::new(AtomicBool::new(false));
     let first = tokio::spawn(plain_link(netif_a, netif_b, stop.clone()));
     let to = SocketAddr::V6(SocketAddrV6::new(addr_b, 8773, 0, 0));
@@ -249,7 +309,7 @@ async fn the_next_run_closes_what_a_crash_left_open() {
     let (dead, netif_b) = first.await.unwrap();
     drop((a, net_a, dead));
 
-    let (net_a, again, netif_a) = stack(A);
+    let (net_a, again, netif_a) = stack(A, true);
     assert_eq!(again, addr_a);
     let resetter = netif_a.resetter();
     tokio::spawn(plain_link(netif_a, netif_b, Arc::default()));

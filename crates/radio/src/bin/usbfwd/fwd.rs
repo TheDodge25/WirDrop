@@ -1908,6 +1908,8 @@ fn tx_loop(
         0
     };
     let timer = wait::Timer::new();
+    // Frames taken from the host so far, and the count last told to it (TAKEN_REPORT).
+    let (mut taken, mut told, mut told_at) = (0u64, 0u64, Instant::now());
     // 할 일이 없을 때 깨어나는 간격(ms): 재정렬 버퍼의 시한(80 ms)과 멈춘 창을 봅니다. 호스트가 보낸 것은
     // 기다리지 않고 바로 깨웁니다. USBFWD_ACK_POLL=0으로 ACK를 잡아 둔 동안은 1 ms.
     const IDLE_MS: i32 = 10;
@@ -2083,6 +2085,7 @@ fn tx_loop(
                 let mut off = 0;
                 while let Some((rate, noack, f, next)) = host_record(&buf[..n], off) {
                     off = next;
+                    taken += 1;
                     let ack = (f[4] & 1 == 0).then(|| pure_ack(f)).flatten();
                     if ack.is_some() {
                         ack_latency(relay, &relay.ack_host_us);
@@ -2170,6 +2173,30 @@ fn tx_loop(
             air(&mut pool, &d, r, na, vht, false);
         }
         flush(&mut pool);
+        // Tell the host how many of its frames the radio has taken, so that it keeps no more than
+        // it chooses on their way here: what it sends faster than the air carries otherwise waits
+        // in this socket's buffer (megabytes), where it can't put a TCP resend first.
+        // Said again now and then even with nothing new, so that a lost report can't leave the host
+        // waiting, and it knows we report.
+        let since = told_at.elapsed();
+        if taken != told && (taken - told >= TAKEN_EVERY || since >= TAKEN_GAP) || since >= TAKEN_AGAIN {
+            let mut m = [0u8; 12];
+            m[0] = TAKEN_REPORT;
+            m[4..].copy_from_slice(&taken.to_le_bytes());
+            if let Some(to) = *relay.peer.lock().unwrap() {
+                let _ = relay.sock.send_to(&m, to);
+            }
+            (told, told_at) = (taken, Instant::now());
+        }
     }
     flush(&mut pool);
 }
+
+/// To the host: 4, 0, 0, 0, then the number of its frames (records) handed to the radio so far
+/// (u64 LE). A host that doesn't know it ignores it.
+const TAKEN_REPORT: u8 = 4;
+/// Told after this many more frames, or this long after the last time if fewer.
+const TAKEN_EVERY: u64 = 16;
+const TAKEN_GAP: Duration = Duration::from_millis(1);
+/// Told at least this often.
+const TAKEN_AGAIN: Duration = Duration::from_millis(50);
