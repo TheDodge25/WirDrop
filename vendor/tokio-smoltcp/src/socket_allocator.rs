@@ -55,15 +55,17 @@ type SharedSocketSet = Arc<Mutex<SocketSet<'static>>>;
 pub struct SocketAlloctor {
     sockets: SharedSocketSet,
     buffer_size: BufferSize,
+    tcp_resends_overtake: bool,
     lingering: Lingering,
 }
 
 impl SocketAlloctor {
-    pub(crate) fn new(buffer_size: BufferSize) -> SocketAlloctor {
+    pub(crate) fn new(buffer_size: BufferSize, tcp_resends_overtake: bool) -> SocketAlloctor {
         let sockets = Arc::new(Mutex::new(SocketSet::new(Vec::new())));
         SocketAlloctor {
             sockets,
             buffer_size,
+            tcp_resends_overtake,
             lingering: Arc::default(),
         }
     }
@@ -108,7 +110,9 @@ impl SocketAlloctor {
     fn alloc_tcp_socket(&self) -> tcp::Socket<'static> {
         let rx_buffer = tcp::SocketBuffer::new(vec![0; self.buffer_size.tcp_rx_size]);
         let tx_buffer = tcp::SocketBuffer::new(vec![0; self.buffer_size.tcp_tx_size]);
-        tcp::Socket::new(rx_buffer, tx_buffer)
+        let mut socket = tcp::Socket::new(rx_buffer, tx_buffer);
+        socket.set_resends_overtake(self.tcp_resends_overtake);
+        socket
     }
     fn alloc_udp_socket(&self) -> udp::Socket<'static> {
         let rx_buffer = udp::PacketBuffer::new(

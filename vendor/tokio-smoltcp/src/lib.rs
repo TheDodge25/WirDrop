@@ -52,6 +52,11 @@ pub struct NetConfig {
     pub ip_addr: IpCidr,
     pub gateway: Vec<IpAddress>,
     pub buffer_size: BufferSize,
+    /// Set when the device sends TCP resends ahead of data it still has queued, so that a resent
+    /// segment can overtake the original. TCP sockets then leave data above the peer's highest
+    /// SACK on its way after a timeout, and resend a segment on a partial ACK only once SACK
+    /// shows it lost. See `tcp::Socket::set_resends_overtake`.
+    pub tcp_resends_overtake: bool,
 }
 
 impl NetConfig {
@@ -61,6 +66,7 @@ impl NetConfig {
             ip_addr,
             gateway,
             buffer_size: Default::default(),
+            tcp_resends_overtake: false,
         }
     }
 }
@@ -133,6 +139,7 @@ impl Net {
             iface,
             buffer_device,
             config.buffer_size,
+            config.tcp_resends_overtake,
             stopper.clone(),
         );
 

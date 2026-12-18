@@ -5,10 +5,13 @@
 //! for each, and resent everything after it).
 //!
 //! The link takes from a stack only what it can send, as owly's node does, so packets wait in
-//! usernet's queue to the node. With that queue at 64 packets and the stack waiting for room,
-//! this test ran at 5.2 MB/s with no wait for data over 45 ms; at 4096 (as now) 4.2 MB/s with one
-//! 416 ms wait. On the phone, though, the short queue made sending 1.7 times slower (0.7.3), so
-//! the bounds below are the ones both pass.
+//! usernet's queue to the node: up to 4096, about 400 ms here. Resends that waited behind them
+//! too outlasted the retransmission timeout, which then resent everything unacknowledged, and in
+//! loss recovery every partial ACK resent a segment that was only on its way: 4.2 MB/s with a
+//! 428 ms wait for data (on the phone, 6% of a 2.3 GB upload went twice). With resends ahead of
+//! the queue, a timeout that resends only the holes SACK shows, and partial ACKs that resend
+//! only what SACK calls lost: 5.1 to 5.3 MB/s (the link's limit is 5.2), with the longest wait
+//! for data 14 to 31 ms in most runs and 73 ms in one of nine.
 #![cfg(not(windows))]
 
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
@@ -123,8 +126,8 @@ async fn tcp_mends_runs_of_lost_segments_in_round_trips() {
     assert!(lost >= 5 * RUN, "the link lost too little to test anything ({lost})");
     // The link's limit is PER_MS packets of 1390 bytes for 6 ms of every 16: 5.2 MB/s.
     let limit = (PER_MS * 1390) as f64 * 1000.0 * 6.0 / 16.0;
-    assert!(BYTES as f64 / secs > 0.6 * limit, "{:.1} MB/s", BYTES as f64 / secs / 1e6);
-    assert!(longest < Duration::from_secs(1), "waited {} ms for data", longest.as_millis());
+    assert!(BYTES as f64 / secs > 0.85 * limit, "{:.1} MB/s", BYTES as f64 / secs / 1e6);
+    assert!(longest < Duration::from_millis(150), "waited {} ms for data", longest.as_millis());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

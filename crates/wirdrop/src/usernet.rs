@@ -40,8 +40,13 @@ const QUEUE: usize = 4096;
 /// never-waiting queue is back, with its drops counted.
 const TO_AIR: usize = 4096;
 
-/// Room [Resetter::reset] waits for in the queue to the node before it resets the connections:
-/// a reset that finds the queue full is dropped like any packet.
+/// Packets that go to the node ahead of [TO_AIR]'s: TCP resends and resets. Behind megabytes in
+/// that queue, a resend took longer than the retransmission timeout to reach the air, and the
+/// timeout then sent up to 4 MB again (a 2.3 GB upload resent 6% of it).
+const FIRST: usize = 1024;
+
+/// Room [Resetter::reset] waits for in the queue to the node that resets take ([FIRST]) before it
+/// resets the connections: a reset that finds the queue full is dropped like any packet.
 const RESET_ROOM: usize = 64;
 /// How long it waits for that room at most (the node takes nothing while the peer is away).
 const ROOM_WAIT: Duration = Duration::from_secs(1);
@@ -53,16 +58,19 @@ pub fn start(mac: [u8; 6], mtu: u32) -> (Net, Ipv6Addr, UserNetif) {
     let addr = MacAddr(mac).link_local();
     let (to_stack, stack_rx) = mpsc::channel(QUEUE);
     let (stack_tx, from_stack) = mpsc::channel(TO_AIR);
+    let (first_tx, first) = mpsc::channel(FIRST);
     let mut caps = DeviceCapabilities::default();
     caps.medium = Medium::Ip;
     caps.max_transmission_unit = mtu as usize;
     let resetter = Resetter {
         flush: Arc::default(),
-        to_air: stack_tx.downgrade(),
+        to_air: first_tx.downgrade(),
     };
     let device = StackEnd {
         rx: stack_rx,
         tx: stack_tx,
+        first: first_tx,
+        sent: HashMap::new(),
         dropped: 0,
         caps,
     };
@@ -85,6 +93,9 @@ pub fn start(mac: [u8; 6], mtu: u32) -> (Net, Ipv6Addr, UserNetif) {
         udp_tx_meta_size: 64,
         ..BufferSize::default()
     };
+    // Resends and resets jump the queue to the air ([FIRST]), so a resent segment can overtake
+    // data still waiting there. The sockets must then not take that waiting data for lost.
+    cfg.tcp_resends_overtake = true;
     let net = tokio_smoltcp::Net::new(device, cfg);
     tracing::info!("in-app IPv6 stack up: {addr}");
     (
@@ -92,6 +103,7 @@ pub fn start(mac: [u8; 6], mtu: u32) -> (Net, Ipv6Addr, UserNetif) {
         addr,
         UserNetif {
             from_stack,
+            first,
             to_stack,
             dropped: 0,
             addr,
@@ -115,6 +127,8 @@ fn random_seed() -> u64 {
 /// The node's end: what the stack sends goes to the air, what peers send goes to the stack.
 pub struct UserNetif {
     from_stack: mpsc::Receiver<Vec<u8>>,
+    /// Resends and resets, taken before [UserNetif::from_stack]'s packets.
+    first: mpsc::Receiver<Vec<u8>>,
     to_stack: mpsc::Sender<Vec<u8>>,
     dropped: u64,
     addr: Ipv6Addr,
@@ -191,7 +205,11 @@ impl Netif for UserNetif {
                 continue;
             }
             // Nothing awaits after the packet arrives, so dropping this future loses none.
-            let data = self.from_stack.recv().await.ok_or_else(|| io::Error::other("the in-app stack stopped"))?;
+            let data = tokio::select! {
+                biased;
+                Some(data) = self.first.recv() => data,
+                data = self.from_stack.recv() => data.ok_or_else(|| io::Error::other("the in-app stack stopped"))?,
+            };
             if let Some(p) = self.outgoing(data) {
                 return Ok(p);
             }
@@ -202,7 +220,10 @@ impl Netif for UserNetif {
         loop {
             let data = match self.pending.pop_front() {
                 Some(d) => d,
-                None => self.from_stack.try_recv().ok()?,
+                None => match self.first.try_recv() {
+                    Ok(d) => d,
+                    Err(_) => self.from_stack.try_recv().ok()?,
+                },
             };
             if let Some(p) = self.outgoing(data) {
                 return Some(p);
@@ -229,7 +250,12 @@ impl Netif for UserNetif {
 struct StackEnd {
     rx: mpsc::Receiver<Vec<u8>>,
     tx: mpsc::Sender<Vec<u8>>,
-    /// Packets the node had no room for ([TO_AIR] full).
+    /// Resends and resets, which go ahead of [StackEnd::tx]'s packets.
+    first: mpsc::Sender<Vec<u8>>,
+    /// The end of the furthest data sent on each connection (by our port and theirs), to tell
+    /// resends.
+    sent: HashMap<(u16, u16), u32>,
+    /// Packets the node had no room for ([TO_AIR] or [FIRST] full).
     dropped: u64,
     caps: DeviceCapabilities,
 }
@@ -250,8 +276,10 @@ impl Sink<Vec<u8>> for StackEnd {
     }
 
     fn start_send(mut self: Pin<&mut Self>, p: Vec<u8>) -> io::Result<()> {
+        let first = goes_first(&mut self.sent, &p);
+        let tx = if first { &self.first } else { &self.tx };
         // The node behind: drop, as a full interface queue would; TCP resends.
-        if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(p) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(p) {
             self.dropped += 1;
             if self.dropped.is_power_of_two() {
                 tracing::warn!("AWDL node behind: {} packets from the in-app stack dropped", self.dropped);
@@ -277,11 +305,51 @@ impl AsyncDevice for StackEnd {
 
 const ICMPV6: u8 = 58;
 const TCP: u8 = 6;
-/// The RST bit of a TCP header's flags byte.
+/// The bits of a TCP header's flags byte.
+const FIN: u8 = 0x01;
+const SYN: u8 = 0x02;
 const RST: u8 = 0x04;
 const UDP: u8 = 17;
 const NS: u8 = 135;
 const NA: u8 = 136;
+
+/// Whether `ip` goes ahead of the queue to the air: a TCP segment that sends again data, a SYN or a
+/// FIN already sent (by `sent`, which it updates), or a reset.
+fn goes_first(sent: &mut HashMap<(u16, u16), u32>, ip: &[u8]) -> bool {
+    let Some(fl) = tcp_flags(ip) else { return false };
+    let tcp = &ip[40..];
+    let ports = (u16::from_be_bytes([tcp[0], tcp[1]]), u16::from_be_bytes([tcp[2], tcp[3]]));
+    if fl & RST != 0 {
+        sent.remove(&ports);
+        return true;
+    }
+    let len = tcp.len().saturating_sub(usize::from(tcp[12] >> 4) * 4) as u32;
+    let syn_fin = u32::from(fl & (SYN | FIN) != 0);
+    if len == 0 && syn_fin == 0 {
+        return false;
+    }
+    let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+    let end = seq.wrapping_add(len).wrapping_add(syn_fin);
+    if fl & SYN != 0 && sent.get(&ports) != Some(&end) {
+        // A new connection on these ports (or the first SYN): it starts afresh.
+        if sent.len() >= 1024 {
+            sent.clear();
+        }
+        sent.insert(ports, end);
+        return false;
+    }
+    match sent.get_mut(&ports) {
+        Some(e) if (end.wrapping_sub(*e) as i32) <= 0 => true,
+        Some(e) => {
+            *e = end;
+            false
+        }
+        None => {
+            sent.insert(ports, end);
+            false
+        }
+    }
+}
 
 /// The flags of `ip`'s TCP header, if it is a TCP segment (smoltcp adds no extension headers).
 fn tcp_flags(ip: &[u8]) -> Option<u8> {
@@ -353,6 +421,11 @@ enum Dir {
 const TRACE_FIRST: u32 = 40;
 /// Incoming ACKs with SACK blocks logged per connection (each shows what the peer still lacks).
 const TRACE_SACKS: u32 = 400;
+/// Resent segments logged one by one per connection; after that, one line per run of them
+/// (a 2.3 GB upload resent 103,900, a 19 MB log).
+const TRACE_RESENDS: u32 = 200;
+/// A resend that follows the last one within this, at the next sequence number, continues its run.
+const RUN_GAP: Duration = Duration::from_millis(50);
 
 /// The packet log: each TCP connection's first packets, its SYN, FIN and RST, every segment we
 /// send again, and everything else but TCP.
@@ -369,6 +442,58 @@ struct Flow {
     resent: u32,
     /// Incoming ACKs with SACK blocks logged: they show what the peer is missing.
     sacks: u32,
+    /// The peer's highest ACK number and when it last moved on.
+    acked: Option<(u32, Instant)>,
+    /// The SACK blocks of the peer's latest segment that had any, relative to its ACK number.
+    last_sack: String,
+    /// When the peer's latest segment came.
+    heard: Option<Instant>,
+    /// The resends going out now, for one line about them all.
+    run: Option<Run>,
+}
+
+/// Contiguous segments we sent again, one after another, and what the peer had said before.
+struct Run {
+    start: u32,
+    end: u32,
+    segments: u32,
+    began: Instant,
+    last: Instant,
+    /// The peer's ACK and SACK state when it began, and how much was unacknowledged.
+    before: String,
+}
+
+impl Flow {
+    /// Logs the run of resends going out, if any, as one line.
+    fn end_run(&mut self, peer: Ipv6Addr, theirs: u16, ours: u16) {
+        let Some(run) = self.run.take() else { return };
+        if self.resent <= TRACE_RESENDS {
+            return;
+        }
+        tracing::debug!(
+            "tcp -> [{peer}]:{theirs} :{ours} resent {} segments ({} KB, seq {}..{}) in {} ms; before it: {}",
+            run.segments,
+            run.end.wrapping_sub(run.start) / 1000,
+            run.start,
+            run.end,
+            run.last.duration_since(run.began).as_millis(),
+            run.before
+        );
+    }
+
+    /// What the peer had said when a resend of `seq` began.
+    fn before_resend(&self, seq: u32, now: Instant) -> String {
+        let Some((ack, at)) = self.acked else { return "no ACK yet".into() };
+        let unacked = self.sent_end.map_or(0, |e| e.wrapping_sub(ack));
+        format!(
+            "ACK {ack} (seq +{} past it) moved on {} ms ago, last heard {} ms ago, {} KB unacknowledged, last SACK{}",
+            seq.wrapping_sub(ack) as i32,
+            now.duration_since(at).as_millis(),
+            self.heard.map_or(0, |h| now.duration_since(h).as_millis()),
+            unacked / 1000,
+            if self.last_sack.is_empty() { " none" } else { &self.last_sack }
+        )
+    }
 }
 
 impl Trace {
@@ -393,6 +518,7 @@ impl Trace {
                 let key = (ours, theirs);
                 let flow = self.flows.entry(key).or_default();
                 let special = fl & 0x07 != 0; // FIN, SYN, RST
+                let now = Instant::now();
                 let mut resend = false;
                 if dir == Dir::Out && (len > 0 || fl & 0x03 != 0) {
                     let end = seq.wrapping_add(len).wrapping_add(u32::from(fl & 0x03 != 0));
@@ -400,17 +526,51 @@ impl Trace {
                         Some(e) if (end.wrapping_sub(e) as i32) <= 0 => {
                             resend = true;
                             flow.resent += 1;
+                            match &mut flow.run {
+                                Some(run) if run.end == seq && now.duration_since(run.last) < RUN_GAP => {
+                                    run.end = end;
+                                    run.segments += 1;
+                                    run.last = now;
+                                }
+                                _ => {
+                                    flow.end_run(peer, theirs, ours);
+                                    flow.run = Some(Run {
+                                        start: seq,
+                                        end,
+                                        segments: 1,
+                                        began: now,
+                                        last: now,
+                                        before: flow.before_resend(seq, now),
+                                    });
+                                }
+                            }
                         }
-                        _ => flow.sent_end = Some(end),
+                        _ => {
+                            flow.sent_end = Some(end);
+                            flow.end_run(peer, theirs, ours);
+                        }
                     }
                 }
                 let sack = if dir == Dir::In { sack_blocks(body, off, ack) } else { String::new() };
+                if dir == Dir::In {
+                    flow.heard = Some(now);
+                    if fl & 0x10 != 0 && flow.acked.is_none_or(|(a, _)| (ack.wrapping_sub(a) as i32) > 0) {
+                        flow.acked = Some((ack, now));
+                    }
+                    if !sack.is_empty() {
+                        flow.last_sack.clone_from(&sack);
+                    }
+                }
+                if special {
+                    flow.end_run(peer, theirs, ours);
+                }
+                let resend_logged = resend && flow.resent <= TRACE_RESENDS;
                 let sack_logged = !sack.is_empty() && flow.sacks < TRACE_SACKS;
                 if sack_logged {
                     flow.sacks += 1;
                 }
                 let i = dir as usize;
-                if !(special || resend || sack_logged || flow.logged[i] < TRACE_FIRST) {
+                if !(special || resend_logged || sack_logged || flow.logged[i] < TRACE_FIRST) {
                     return;
                 }
                 flow.logged[i] += 1;
@@ -600,6 +760,48 @@ mod tests {
     }
 
     #[test]
+    fn resends_one_after_another_make_one_run() {
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_test_writer()
+                .finish(),
+        );
+        let ours = MacAddr(OURS).link_local();
+        let theirs = MacAddr(THEIRS).link_local();
+        let mut t = Trace::default();
+        let out = |seq| tcp(ours, theirs, (55781, 8770), seq, 0x10, 1000);
+        let mut ack = tcp(theirs, ours, (8770, 55781), 1, 0x10, 0);
+        ack[48..52].copy_from_slice(&2000u32.to_be_bytes());
+        for k in 0..10 {
+            t.packet(Dir::Out, &out(k * 1000));
+        }
+        t.packet(Dir::In, &ack);
+        let flow = |t: &Trace| -> (u32, Option<(u32, u32, u32)>) {
+            let f = &t.flows[&(55781, 8770)];
+            (f.resent, f.run.as_ref().map(|r| (r.start, r.end, r.segments)))
+        };
+        for k in 2..5 {
+            t.packet(Dir::Out, &out(k * 1000));
+        }
+        assert_eq!(flow(&t), (3, Some((2000, 5000, 3))));
+        assert!(
+            t.flows[&(55781, 8770)]
+                .run
+                .as_ref()
+                .unwrap()
+                .before
+                .starts_with("ACK 2000 (seq +0 past it)")
+        );
+        // Not the next segment: a new run.
+        t.packet(Dir::Out, &out(7000));
+        assert_eq!(flow(&t), (4, Some((7000, 8000, 1))));
+        // New data ends it.
+        t.packet(Dir::Out, &out(10_000));
+        assert_eq!(flow(&t), (4, None));
+    }
+
+    #[test]
     fn smoltcp_reads_our_advert_as_one() {
         use tokio_smoltcp::smoltcp::phy::ChecksumCapabilities;
         use tokio_smoltcp::smoltcp::wire::{Icmpv6Packet, Icmpv6Repr, Ipv6Packet as Ip, NdiscRepr, RawHardwareAddress};
@@ -623,10 +825,13 @@ mod tests {
     fn packets_the_node_has_no_room_for_are_counted() {
         use futures::task::noop_waker;
         let (tx, mut from_stack) = mpsc::channel(2);
+        let (first, _first_rx) = mpsc::channel(2);
         let (_to_stack, rx) = mpsc::channel(2);
         let mut end = StackEnd {
             rx,
             tx,
+            first,
+            sent: HashMap::new(),
             dropped: 0,
             caps: DeviceCapabilities::default(),
         };
@@ -644,6 +849,30 @@ mod tests {
         drop(from_stack);
         end.as_mut().start_send(vec![3]).unwrap();
         assert_eq!(end.dropped, 1);
+    }
+
+    #[test]
+    fn resends_and_resets_go_first() {
+        let ours = MacAddr(OURS).link_local();
+        let theirs = MacAddr(THEIRS).link_local();
+        let seg = |seq, flags, len| tcp(ours, theirs, (50000, 8770), seq, flags, len);
+        let mut sent = HashMap::new();
+        let mut first = |p: Vec<u8>| goes_first(&mut sent, &p);
+        assert!(!first(seg(100, SYN, 0)));
+        assert!(first(seg(100, SYN, 0)), "the SYN again");
+        assert!(!first(seg(101, 0x10, 0)), "a bare ACK is never a resend");
+        assert!(!first(seg(101, 0x18, 1000)));
+        assert!(!first(seg(1101, 0x10, 1000)));
+        assert!(first(seg(101, 0x10, 1000)), "the first segment again");
+        assert!(first(seg(601, 0x10, 500)), "part of it");
+        assert!(!first(seg(2101, 0x11, 0)), "the FIN");
+        assert!(first(seg(2101, 0x11, 0)), "the FIN again");
+        assert!(first(seg(2102, RST | 0x10, 0)), "a reset");
+        // A new connection on the same ports starts afresh.
+        assert!(!first(seg(7, SYN, 0)));
+        assert!(!first(seg(8, 0x10, 100)));
+        // Not TCP.
+        assert!(!first(vec![0x60; 48]));
     }
 
     #[test]

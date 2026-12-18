@@ -630,6 +630,10 @@ pub struct Socket<'a> {
     /// WirDrop: timeouts in a row with SND.UNA standing still. At two the scoreboard goes, in
     /// case the remote dropped data it had reported (reneging).
     rto_stuck: u8,
+    /// WirDrop: whether resends can overtake earlier segments on their way, as on a link that
+    /// sends them ahead of a deep queue. Then a partial ACK or a timeout no longer means that
+    /// the next segment not SACKed is lost: it may still be in that queue.
+    resends_overtake: bool,
 
     /// Duration for Delayed ACK. If None no ACKs will be delayed.
     ack_delay: Option<Duration>,
@@ -726,6 +730,7 @@ impl<'a> Socket<'a> {
             rexmit_next: TcpSeqNumber::default(),
             rto_high: None,
             rto_stuck: 0,
+            resends_overtake: false,
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Instant::from_secs(0),
@@ -1233,6 +1238,14 @@ impl<'a> Socket<'a> {
         self.set_state(State::Closed);
     }
 
+    /// WirDrop: tells the socket that its resends can overtake earlier segments still on their
+    /// way, as on a link that sends them ahead of a deep queue. Loss recovery then trusts only
+    /// SACK: a partial ACK resends the next segment only when SACK shows it lost, and a timeout
+    /// with SACK information resends only the holes below the highest SACK.
+    pub fn set_resends_overtake(&mut self, overtake: bool) {
+        self.resends_overtake = overtake;
+    }
+
     /// Return whether the socket is passively listening for incoming connections.
     ///
     /// In terms of the TCP state machine, the socket must be in the `LISTEN` state.
@@ -1585,7 +1598,16 @@ impl<'a> Socket<'a> {
                 self.pending_fast_retransmit = false;
             }
             // A partial ACK whose first missing segment wasn't resent in this recovery (RFC 6582).
-            Some(_) if ack_len > 0 && self.rexmit_next <= self.local_seq_no => {
+            // Where resends overtake, only if SACK calls it lost (RFC 6675): the partial ACK can
+            // come while it is still on its way, and resending it on every such ACK sent much of
+            // an upload twice.
+            Some(_)
+                if ack_len > 0
+                    && self.rexmit_next <= self.local_seq_no
+                    && (!self.resends_overtake
+                        || !self.remote_has_sack
+                        || self.sacked.is_lost(self.local_seq_no, self.remote_mss)) =>
+            {
                 self.pending_fast_retransmit = true;
             }
             None if self.rto_high.is_none()
@@ -2703,23 +2725,36 @@ impl<'a> Socket<'a> {
                     .inner_mut()
                     .on_rto(cx.now(), in_flight);
 
-                // Rewind "last sequence number sent", as if we never
-                // had sent them. This will cause all data in the queue
-                // to be sent again.
-                //
-                // WirDrop: all but what the remote SACKed, and without a second timeout in a row
-                // with SND.UNA stuck (the remote may have dropped what it reported). Loss
-                // recovery ends; a new one waits until SND.UNA passes what was sent (RFC 6675 5.1).
                 let high = self.high_sent();
-                self.remote_last_seq = self.local_seq_no;
-                self.rto_high = (high > self.remote_last_seq).then_some(high);
-                self.recovery = None;
-                self.pending_fast_retransmit = false;
                 self.rto_stuck = self.rto_stuck.saturating_add(1);
                 if self.rto_stuck >= 2 {
+                    // WirDrop: a second timeout in a row with SND.UNA stuck: the remote may have
+                    // dropped what it reported holding.
                     self.sacked.clear();
                 }
-                self.skip_sacked();
+                if !self.resends_overtake || self.sacked.ranges().is_empty() {
+                    // Rewind "last sequence number sent", as if we never
+                    // had sent them. This will cause all data in the queue
+                    // to be sent again.
+                    //
+                    // WirDrop: all but what the remote SACKed. Loss recovery ends; a new one waits
+                    // until SND.UNA passes what was sent (RFC 6675 5.1).
+                    self.remote_last_seq = self.local_seq_no;
+                    self.rto_high = (high > self.remote_last_seq).then_some(high);
+                    self.recovery = None;
+                    self.pending_fast_retransmit = false;
+                } else {
+                    // WirDrop: resends overtake, and the remote SACKed data past SND.UNA, so it
+                    // is there and taking data in; what it lacks are the holes below its highest
+                    // SACK, most likely a resend that was lost too. Those go again, the first at
+                    // once, in a new loss recovery. Data above the highest SACK may well be still
+                    // on its way (on the phone, the queue to the air holds a second of data) and
+                    // isn't sent again: rewinding to SND.UNA resent up to 4 MB at a time. If it
+                    // was lost, the next timeout clears the scoreboard and rewinds.
+                    self.recovery = Some(high);
+                    self.rexmit_next = self.local_seq_no;
+                    self.pending_fast_retransmit = true;
+                }
 
                 // Inform RTTE, so that it can can handle RTO backoff
                 self.rtte.on_rto();
@@ -10019,6 +10054,28 @@ mod test {
     }
 
     #[test]
+    fn test_partial_ack_with_sack_waits_for_data_still_on_its_way_where_resends_overtake() {
+        // "aaa" is lost; "BBB" to "DDD" arrived; "eee" and "FFF" are on their way, behind a
+        // queue the resend of "aaa" went ahead of. Once the
+        // resent "aaa" is in, the ACK (to "DDD") is partial, but nothing shows "eee" lost, so it
+        // isn't resent (it was, on every such ACK, sending much of an upload twice).
+        let mut s = socket_sent_six(true);
+        s.set_resends_overtake(true);
+        send!(s, time 1050, ack_with(0, &[(3, 12)]));
+        recv!(s, time 1060, [TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"aaa"[..],
+            ..RECV_TEMPL
+        }]);
+        send!(s, time 1070, ack_with(12, &[]));
+        recv_nothing!(s, time 1071);
+        send!(s, time 1080, ack_with(18, &[]));
+        assert!(s.recovery.is_none());
+        recv_nothing!(s, time 5000);
+    }
+
+    #[test]
     fn test_timeout_resends_only_what_the_peer_lacks() {
         // "aaa" is lost twice; the remote holds the rest. The timeout resends "aaa" only.
         let mut s = socket_sent_six(true);
@@ -10039,6 +10096,79 @@ mod test {
         send!(s, time 2110, ack_with(18, &[]));
         assert!(s.tx_buffer.is_empty());
         assert!(s.timer.is_idle());
+    }
+
+    #[test]
+    fn test_timeout_resends_data_above_the_highest_sack() {
+        // "aaa" is lost twice, "BBB" to "DDD" arrived, "eee" and "FFF" didn't: the timeout
+        // resends all three (resends keep their order, so the rest would have arrived).
+        let mut s = socket_sent_six(true);
+        send!(s, time 1050, ack_with(0, &[(3, 12)]));
+        recv!(s, time 1060, [TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"aaa"[..],
+            ..RECV_TEMPL
+        }]);
+        recv_nothing!(s, time 1500);
+        for (seq, chunk) in [(0, b"aaa"), (12, b"eee"), (15, b"FFF")] {
+            recv!(s, time 2100, Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + seq,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &chunk[..],
+                ..RECV_TEMPL
+            }));
+        }
+        recv_nothing!(s, time 2100);
+        send!(s, time 2110, ack_with(18, &[]));
+        assert!(s.tx_buffer.is_empty());
+    }
+
+    #[test]
+    fn test_timeout_leaves_data_above_the_highest_sack_on_its_way_where_resends_overtake() {
+        // As above, but resends go ahead of a deep queue, where "eee" and "FFF" may still be.
+        // The timeout resends "aaa" alone: rewinding sent "eee" and "FFF" again too (on the
+        // phone, up to 4 MB at a time).
+        let mut s = socket_sent_six(true);
+        s.set_resends_overtake(true);
+        send!(s, time 1050, ack_with(0, &[(3, 12)]));
+        recv!(s, time 1060, [TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"aaa"[..],
+            ..RECV_TEMPL
+        }]);
+        recv_nothing!(s, time 1500);
+        recv!(s, time 2100, [TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"aaa"[..],
+            ..RECV_TEMPL
+        }]);
+        send!(s, time 2110, ack_with(18, &[]));
+        assert!(s.tx_buffer.is_empty());
+        assert!(s.recovery.is_none());
+    }
+
+    #[test]
+    fn test_partial_ack_resends_the_next_segment_with_sack() {
+        // NewReno's partial ACK, with SACK too: once the resent "aaa" is in, the ACK stops at
+        // "eee", and as resends keep their order, "eee" is lost. It goes again.
+        let mut s = socket_sent_six(true);
+        send!(s, time 1050, ack_with(0, &[(3, 12)]));
+        recv!(s, time 1060, [TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"aaa"[..],
+            ..RECV_TEMPL
+        }]);
+        send!(s, time 1070, ack_with(12, &[]));
+        recv!(s, time 1071, [TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 12,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"eee"[..],
+            ..RECV_TEMPL
+        }]);
     }
 
     #[test]

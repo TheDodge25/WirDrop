@@ -109,11 +109,12 @@ impl Reactor {
         iface: Interface,
         device: BufferDevice,
         buffer_size: BufferSize,
+        tcp_resends_overtake: bool,
         stopper: Arc<Notify>,
     ) -> (Self, impl Future<Output = io::Result<()>> + Send) {
         let iface = Arc::new(Mutex::new(iface));
         let notify = Arc::new(Notify::new());
-        let socket_allocator = SocketAlloctor::new(buffer_size);
+        let socket_allocator = SocketAlloctor::new(buffer_size, tcp_resends_overtake);
         let fut = run(
             async_device,
             iface.clone(),
@@ -192,7 +193,7 @@ mod tests {
         let reactor = Reactor {
             notify: Arc::new(Notify::new()),
             iface: Arc::new(Mutex::new(iface)),
-            socket_allocator: SocketAlloctor::new(BufferSize::default()),
+            socket_allocator: SocketAlloctor::new(BufferSize::default(), false),
         };
 
         reactor.notify();
