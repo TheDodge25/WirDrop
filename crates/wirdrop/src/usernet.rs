@@ -47,10 +47,12 @@ pub fn start(mac: [u8; 6], mtu: u32) -> (Net, Ipv6Addr, UserNetif) {
     };
     let mut cfg = NetConfig::new(IfaceConfig::new(HardwareAddress::Ip), IpCidr::new(addr.into(), 64), vec![]);
     // TCP windows big enough for tens of MB/s over a few ms of AWDL: smoltcp scales its window to
-    // the receive buffer. Each socket, listening ones too, has its own.
+    // the receive buffer. Each socket, listening ones too, has its own. What we send stays in the
+    // send buffer until the peer acknowledges it, so 4 MB lets new data go on while loss recovery
+    // fills a hole (with 1 MB the whole buffer waited on one lost segment).
     cfg.buffer_size = BufferSize {
         tcp_rx_size: 2 << 20,
-        tcp_tx_size: 1 << 20,
+        tcp_tx_size: 4 << 20,
         udp_rx_size: 64 << 10,
         udp_tx_size: 64 << 10,
         udp_rx_meta_size: 64,
@@ -249,6 +251,8 @@ enum Dir {
 
 /// Packets logged for each connection and direction before only SYN, FIN, RST and our resends are.
 const TRACE_FIRST: u32 = 40;
+/// Incoming ACKs with SACK blocks logged per connection (each shows what the peer still lacks).
+const TRACE_SACKS: u32 = 400;
 
 /// The packet log: each TCP connection's first packets, its SYN, FIN and RST, every segment we
 /// send again, and everything else but TCP.
@@ -263,6 +267,8 @@ struct Flow {
     /// The end of the furthest data we sent, and whether there is one yet.
     sent_end: Option<u32>,
     resent: u32,
+    /// Incoming ACKs with SACK blocks logged: they show what the peer is missing.
+    sacks: u32,
 }
 
 impl Trace {
@@ -298,8 +304,13 @@ impl Trace {
                         _ => flow.sent_end = Some(end),
                     }
                 }
+                let sack = if dir == Dir::In { sack_blocks(body, off, ack) } else { String::new() };
+                let sack_logged = !sack.is_empty() && flow.sacks < TRACE_SACKS;
+                if sack_logged {
+                    flow.sacks += 1;
+                }
                 let i = dir as usize;
-                if !(special || resend || flow.logged[i] < TRACE_FIRST) {
+                if !(special || resend || sack_logged || flow.logged[i] < TRACE_FIRST) {
                     return;
                 }
                 flow.logged[i] += 1;
@@ -309,7 +320,7 @@ impl Trace {
                     .map(|(_, c)| *c)
                     .collect();
                 tracing::debug!(
-                    "tcp {way} [{peer}]:{theirs} :{ours} {flags} seq {seq} ack {ack} len {len} win {win}{}",
+                    "tcp {way} [{peer}]:{theirs} :{ours} {flags} seq {seq} ack {ack} len {len} win {win}{sack}{}",
                     if resend { format!(" RESENT (#{} on this connection)", flow.resent) } else { String::new() }
                 );
                 if fl & 0x04 != 0 {
@@ -346,6 +357,37 @@ impl Trace {
             _ => tracing::debug!("ipv6 {way} [{peer}] next header {next}, {} bytes", body.len()),
         }
     }
+}
+
+/// The SACK blocks of a TCP segment's options, as " SACK +a..+b ..." in octets past its ACK
+/// number, or nothing.
+fn sack_blocks(tcp: &[u8], off: usize, ack: u32) -> String {
+    let opts = tcp.get(20..off.min(tcp.len())).unwrap_or_default();
+    let mut i = 0;
+    let mut out = String::new();
+    while i < opts.len() {
+        match opts[i] {
+            0 => break,
+            1 => i += 1,
+            kind => {
+                let Some(&len) = opts.get(i + 1) else { break };
+                let len = usize::from(len);
+                if len < 2 || i + len > opts.len() {
+                    break;
+                }
+                if kind == 5 {
+                    out.push_str(" SACK");
+                    for b in opts[i + 2..i + len].chunks_exact(8) {
+                        let left = u32::from_be_bytes([b[0], b[1], b[2], b[3]]).wrapping_sub(ack) as i32;
+                        let right = u32::from_be_bytes([b[4], b[5], b[6], b[7]]).wrapping_sub(ack) as i32;
+                        out.push_str(&format!(" +{left}..+{right}"));
+                    }
+                }
+                i += len;
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -463,6 +505,23 @@ mod tests {
             }
             other => panic!("not an advert: {other:?}"),
         }
+    }
+
+    #[test]
+    fn sack_blocks_are_shown_past_the_ack() {
+        // A 20-byte header, then NOP, NOP, timestamps (10), NOP, NOP, SACK with two blocks (18).
+        let ack = 1_000_000u32;
+        let mut tcp = vec![0u8; 20];
+        tcp.extend_from_slice(&[1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2, 1, 1, 5, 18]);
+        for (l, r) in [(2780u32, 9730u32), (11120, 12510)] {
+            tcp.extend_from_slice(&(ack + l).to_be_bytes());
+            tcp.extend_from_slice(&(ack + r).to_be_bytes());
+        }
+        let off = tcp.len();
+        assert_eq!(sack_blocks(&tcp, off, ack), " SACK +2780..+9730 +11120..+12510");
+        // Options cut short, or none, show nothing.
+        assert_eq!(sack_blocks(&tcp, off - 4, ack), "");
+        assert_eq!(sack_blocks(&tcp[..20], 20, ack), "");
     }
 
     #[test]
