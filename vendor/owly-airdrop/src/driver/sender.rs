@@ -46,6 +46,11 @@ const BODY_BLOCKS: usize = 64;
 #[derive(Debug, Clone)]
 pub enum Payload {
     Files(Vec<PathBuf>),
+    /// Files another process opened for us (an Android app passes what its
+    /// user picked), under the names they arrive as. They are read through
+    /// these handles, from the start for each send: opening them again by
+    /// path may not be allowed.
+    Open(Vec<(String, Arc<File>)>),
     Urls(Vec<String>),
 }
 
@@ -200,11 +205,15 @@ impl Sender {
         };
         let (offer, mut body) = match payload {
             Payload::Urls(urls) => (Offer::Urls(urls.clone()), None),
-            Payload::Files(paths) => {
-                let paths = paths.clone();
-                let (offer, items) = tokio::task::spawn_blocking(move || offer_for(&paths))
-                    .await
-                    .map_err(io::Error::other)??;
+            Payload::Files(_) | Payload::Open(_) => {
+                let payload = payload.clone();
+                let (offer, items) = tokio::task::spawn_blocking(move || match payload {
+                    Payload::Open(open) => offer_for_items(open_items(open)?),
+                    Payload::Files(paths) => offer_for(&paths),
+                    Payload::Urls(_) => unreachable!(),
+                })
+                .await
+                .map_err(io::Error::other)??;
                 let total = match &offer {
                     Offer::Files(files) => files.iter().filter_map(|f| f.size).sum(),
                     Offer::Urls(_) => 0,
@@ -410,23 +419,58 @@ pub fn prepare_cancellable(
 
 /// The `/Ask` offer for `paths`, from their names and sizes without reading
 /// them, and the items to [pack].
-pub fn offer_for(paths: &[PathBuf]) -> io::Result<(Offer, Vec<(String, PathBuf)>)> {
-    let items = items(paths, &|| Ok(()))?;
+pub fn offer_for(paths: &[PathBuf]) -> io::Result<(Offer, Vec<Item>)> {
+    offer_for_items(items(paths, &|| Ok(()))?)
+}
+
+/// An item to send, under the name it arrives as.
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub name: String,
+    pub source: Source,
+}
+
+/// Where an item's data is.
+#[derive(Debug, Clone)]
+pub enum Source {
+    /// A file or directory (its links are left out, and one here is refused).
+    Path(PathBuf),
+    /// An open file: see [Payload::Open].
+    Open(Arc<File>),
+}
+
+impl Item {
+    fn metadata(&self) -> io::Result<std::fs::Metadata> {
+        match &self.source {
+            Source::Path(path) => std::fs::symlink_metadata(path),
+            Source::Open(file) => file.metadata(),
+        }
+    }
+
+    fn what(&self) -> String {
+        match &self.source {
+            Source::Path(path) => path.display().to_string(),
+            Source::Open(_) => self.name.clone(),
+        }
+    }
+}
+
+fn offer_for_items(items: Vec<Item>) -> io::Result<(Offer, Vec<Item>)> {
     let mut files = Vec::new();
-    for (name, path) in &items {
-        let meta = std::fs::symlink_metadata(path)?;
+    for item in &items {
+        let name = &item.name;
+        let meta = item.metadata()?;
         let size = if meta.file_type().is_symlink() {
             return Err(invalid("symbolic links are not transferred".into()));
-        } else if meta.is_dir() {
+        } else if meta.is_dir()
+            && let Source::Path(path) = &item.source
+        {
             tree_size(path, &format!("./{name}"))?
         } else if meta.is_file() {
-            fits(path, &meta)?;
+            fits(&item.what(), &meta)?;
             meta.len()
         } else {
-            return Err(invalid(format!(
-                "{} isn't a file or directory",
-                path.display()
-            )));
+            return Err(invalid(format!("{} isn't a file or directory", item.what())));
         };
         files.push(ask_file(name, &meta, size));
     }
@@ -437,7 +481,7 @@ pub fn offer_for(paths: &[PathBuf]) -> io::Result<(Offer, Vec<(String, PathBuf)>
 fn items(
     paths: &[PathBuf],
     check: &dyn Fn() -> io::Result<()>,
-) -> io::Result<Vec<(String, PathBuf)>> {
+) -> io::Result<Vec<Item>> {
     check()?;
     let mut items = Vec::new();
     for path in paths {
@@ -446,11 +490,25 @@ fn items(
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| invalid(format!("{} has no UTF-8 file name", path.display())))?;
-        RelPath::file_name(name).map_err(|e| invalid(e.to_string()))?;
-        if items.iter().any(|(n, _): &(String, PathBuf)| n == name) {
+        items.push((name.to_string(), Source::Path(path.clone())));
+    }
+    named(items)
+}
+
+/// [Payload::Open]'s items.
+fn open_items(open: Vec<(String, Arc<File>)>) -> io::Result<Vec<Item>> {
+    named(open.into_iter().map(|(name, file)| (name, Source::Open(file))).collect())
+}
+
+/// Items with names a receiver takes, none twice.
+fn named(sources: Vec<(String, Source)>) -> io::Result<Vec<Item>> {
+    let mut items: Vec<Item> = Vec::new();
+    for (name, source) in sources {
+        RelPath::file_name(&name).map_err(|e| invalid(e.to_string()))?;
+        if items.iter().any(|i| i.name == name) {
             return Err(invalid(format!("two items are called {name}")));
         }
-        items.push((name.to_string(), path.clone()));
+        items.push(Item { name, source });
     }
     if items.is_empty() {
         return Err(invalid("nothing to send".into()));
@@ -460,7 +518,7 @@ fn items(
 
 /// Writes the archive of `items` to `out`, returning their `/Ask` entries.
 fn pack(
-    items: &[(String, PathBuf)],
+    items: &[Item],
     compressor: Compressor,
     check: &dyn Fn() -> io::Result<()>,
     out: impl Write,
@@ -472,27 +530,30 @@ fn pack(
         check,
     };
     // UP-2a: the root entry first.
-    writer.entry(
-        &dir_entry(".", mtime(&std::fs::metadata(&items[0].1)?)),
-        None,
-    )?;
+    let first = match &items[0].source {
+        Source::Path(path) => std::fs::metadata(path)?,
+        Source::Open(file) => file.metadata()?,
+    };
+    writer.entry(&dir_entry(".", mtime(&first)), None)?;
     let mut files = Vec::new();
-    for (name, path) in items {
+    for item in items {
+        let name = &item.name;
         check()?;
-        let meta = std::fs::symlink_metadata(path)?;
+        let meta = item.metadata()?;
         if meta.file_type().is_symlink() {
             return Err(invalid("symbolic links are not transferred".into()));
         }
-        let size = if meta.is_dir() {
-            writer.tree(path, &format!("./{name}"))?
-        } else if meta.is_file() {
-            writer.file(path, &format!("./{name}"), &meta)?;
-            meta.len()
-        } else {
-            return Err(invalid(format!(
-                "{} isn't a file or directory",
-                path.display()
-            )));
+        let size = match &item.source {
+            Source::Path(path) if meta.is_dir() => writer.tree(path, &format!("./{name}"))?,
+            Source::Path(path) if meta.is_file() => {
+                writer.file(path, &format!("./{name}"), &meta)?;
+                meta.len()
+            }
+            Source::Open(file) if meta.is_file() => {
+                writer.open_file(file, &format!("./{name}"), &meta)?;
+                meta.len()
+            }
+            _ => return Err(invalid(format!("{} isn't a file or directory", item.what()))),
         };
         files.push(ask_file(name, &meta, size));
     }
@@ -510,13 +571,35 @@ fn ask_file(name: &str, meta: &std::fs::Metadata, size: u64) -> AskFile {
     }
 }
 
+/// Reads an open file from its start without moving its offset, which a
+/// send before this one (or the process that opened it) may have moved.
+struct FromStart<'a> {
+    file: &'a File,
+    at: u64,
+}
+
+impl Read for FromStart<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = read_at(self.file, buf, self.at)?;
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+
+#[cfg(unix)]
+fn read_at(file: &File, buf: &mut [u8], at: u64) -> io::Result<usize> {
+    std::os::unix::fs::FileExt::read_at(file, buf, at)
+}
+
+#[cfg(windows)]
+fn read_at(file: &File, buf: &mut [u8], at: u64) -> io::Result<usize> {
+    std::os::windows::fs::FileExt::seek_read(file, buf, at)
+}
+
 /// A file the odc archive can hold.
-fn fits(path: &Path, meta: &std::fs::Metadata) -> io::Result<()> {
+fn fits(what: &str, meta: &std::fs::Metadata) -> io::Result<()> {
     if meta.len() > cpio::ODC_MAX_SIZE {
-        return Err(invalid(format!(
-            "{} is too large for an archive",
-            path.display()
-        )));
+        return Err(invalid(format!("{what} is too large for an archive")));
     }
     Ok(())
 }
@@ -587,7 +670,7 @@ fn tree_size(path: &Path, name: &str) -> io::Result<u64> {
         if meta.is_dir() {
             total += tree_size(&child_path, &format!("{name}/{child_name}"))?;
         } else {
-            fits(&child_path, &meta)?;
+            fits(&child_path.display().to_string(), &meta)?;
             total += meta.len();
         }
     }
@@ -677,11 +760,22 @@ impl<W: Write> ArchiveWriter<'_, W> {
 
     fn file(&mut self, path: &Path, name: &str, meta: &std::fs::Metadata) -> io::Result<()> {
         (self.check)()?;
-        fits(path, meta)?;
+        fits(&path.display().to_string(), meta)?;
         let mut file = File::open(path)?;
         self.entry(
             &file_entry(name, meta.len(), 0, mtime(meta)),
             Some(&mut file),
+        )
+    }
+
+    /// An open file, read from its start through its own handle.
+    fn open_file(&mut self, file: &File, name: &str, meta: &std::fs::Metadata) -> io::Result<()> {
+        (self.check)()?;
+        fits(name, meta)?;
+        let mut from_start = FromStart { file, at: 0 };
+        self.entry(
+            &file_entry(name, meta.len(), 0, mtime(meta)),
+            Some(&mut from_start),
         )
     }
 
@@ -725,5 +819,47 @@ mod tests {
         let e = write(&mut ours, &[0; 4096]).await.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::TimedOut);
         assert_eq!(started.elapsed(), WRITE_TIMEOUT);
+    }
+
+    /// Files handed over open pack as the same files named by path do, read
+    /// from their start wherever their handles were left, and again for a
+    /// second send.
+    #[test]
+    fn open_files_pack_as_their_paths_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let (video, photo) = (dir.path().join("영상 1.mov"), dir.path().join("photo.jpg"));
+        std::fs::write(&video, vec![7u8; 300_000]).unwrap();
+        std::fs::write(&photo, b"a photo").unwrap();
+        let by_path = items(&[video.clone(), photo.clone()], &|| Ok(())).unwrap();
+        let open = |p: &Path| {
+            let mut f = File::open(p).unwrap();
+            f.seek(io::SeekFrom::End(0)).unwrap();
+            Arc::new(f)
+        };
+        let handed = open_items(vec![
+            ("영상 1.mov".into(), open(&video)),
+            ("photo.jpg".into(), open(&photo)),
+        ])
+        .unwrap();
+        let packed = |items: &[Item]| {
+            let mut out = Vec::new();
+            let files = pack(items, Compressor::Gzip, &|| Ok(()), &mut out).unwrap();
+            (out, files)
+        };
+        let (expected, expected_files) = packed(&by_path);
+        let (got, files) = packed(&handed);
+        assert_eq!(got, expected);
+        assert_eq!(format!("{files:?}"), format!("{expected_files:?}"));
+        assert_eq!(packed(&handed).0, expected, "a second send differs");
+        let (offer, _) = offer_for_items(handed).unwrap();
+        assert_eq!(format!("{offer:?}"), format!("{:?}", offer_for(&[video, photo]).unwrap().0));
+    }
+
+    #[test]
+    fn open_items_need_names_a_receiver_takes() {
+        let f = Arc::new(tempfile::tempfile().unwrap());
+        assert!(open_items(vec![("a/b".into(), f.clone())]).is_err());
+        assert!(open_items(vec![("a".into(), f.clone()), ("a".into(), f)]).is_err());
+        assert!(open_items(vec![]).is_err());
     }
 }

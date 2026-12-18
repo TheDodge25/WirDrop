@@ -8,7 +8,10 @@
 //!
 //!     wirdrop-cli receive [--save DIR] [--accept-all]
 //!     wirdrop-cli send FILE... [--to NAME] [--wait SECS] [--wake-external]
+//!     wirdrop-cli send --files-socket NAME ...
 //!
+//! --files-socket NAME (Android, Linux): the app hands us the files to send already open, on the
+//! abstract Unix socket NAME (see wirdrop::handoff), instead of copying them to paths first.
 //! --wake-external: the app sends the AirDrop BLE wake advert itself (Android has no BLE here).
 //!
 //! 옵션: --name NAME (기본: 컴퓨터 이름), --usbfwd PATH, --wintun PATH, --state DIR, --apple-id
@@ -32,6 +35,8 @@ const DATA_VHT: &str = "1/2";
 struct Args {
     cmd: String,
     files: Vec<PathBuf>,
+    /// The abstract socket the app hands us open files on.
+    files_socket: Option<String>,
     name: String,
     usbfwd: PathBuf,
     wintun: PathBuf,
@@ -70,6 +75,7 @@ fn parse() -> io::Result<Args> {
     let mut a = Args {
         cmd: String::new(),
         files: Vec::new(),
+        files_socket: None,
         name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| if cfg!(windows) { "Windows PC" } else { "Android" }.into()),
         usbfwd: pick(&[beside(if cfg!(windows) { "usbfwd.exe" } else { "usbfwd" })]),
         wintun: pick(&[beside("wintun.dll")]),
@@ -117,6 +123,7 @@ fn parse() -> io::Result<Args> {
             "--beamformee" => a.beamformee = true,
             "--data-vht" => a.data_vht = Some(value()?),
             "--wake-external" => a.wake_external = true,
+            "--files-socket" => a.files_socket = Some(value()?),
             s if s.starts_with("--") => return Err(bad(format!("unknown option {s}"))),
             s if a.cmd.is_empty() => a.cmd = s.to_string(),
             s => a.files.push(s.into()),
@@ -133,7 +140,7 @@ fn parse() -> io::Result<Args> {
     }
     match a.cmd.as_str() {
         "receive" => {}
-        "send" if !a.files.is_empty() => {}
+        "send" if !a.files.is_empty() || a.files_socket.is_some() => {}
         _ => {
             return Err(bad(
                 "usage: wirdrop-cli receive [--save DIR] [--accept-all] | wirdrop-cli send FILE... [--to NAME]",
@@ -151,6 +158,8 @@ async fn main() -> io::Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let args = parse()?;
+    // Before the link: the app waits for us to take them.
+    let open = open_files(&args)?;
     let state = State::open(&args.state)?;
     let identity = Identity::load(args.apple_id.as_deref(), state.dir())?;
     let profile = Profile::new(&args.name, state.service_id()?);
@@ -186,7 +195,7 @@ async fn main() -> io::Result<()> {
     let result = if args.cmd == "receive" {
         receive(&args, &mut link, &identity, &profile).await
     } else {
-        send(&args, &mut link, &identity, &profile).await
+        send(&args, open, &mut link, &identity, &profile).await
     };
     if let Err(e) = &result {
         println!("error: {e}");
@@ -299,7 +308,31 @@ async fn ask_yes_no() -> bool {
     .unwrap_or(false)
 }
 
-async fn send(args: &Args, link: &mut Link, identity: &Identity, profile: &Profile) -> io::Result<()> {
+/// Files the app handed us open, under the names they arrive as.
+type OpenFiles = Vec<(String, std::sync::Arc<std::fs::File>)>;
+
+/// The files the app handed us open (--files-socket), each listed with its size.
+fn open_files(args: &Args) -> io::Result<Option<OpenFiles>> {
+    let Some(socket) = &args.files_socket else {
+        return Ok(None);
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let files = wirdrop::handoff::receive_files(socket)?;
+        for (name, file) in &files {
+            let size = file.metadata()?.len();
+            println!("to send: {name} ({:.2} MB)", size as f64 / 1e6);
+        }
+        Ok(Some(files))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = socket;
+        Err(bad("--files-socket is for Android and Linux"))
+    }
+}
+
+async fn send(args: &Args, open: Option<OpenFiles>, link: &mut Link, identity: &Identity, profile: &Profile) -> io::Result<()> {
     let mut discovery = Discovery::start(link.interface(), identity, profile, !args.wake_external).await?;
     if args.wake_external {
         discovery.set_external_wake(true);
@@ -352,7 +385,10 @@ async fn send(args: &Args, link: &mut Link, identity: &Identity, profile: &Profi
             }
         }
     });
-    let payload = Payload::Files(args.files.clone());
+    let payload = match open {
+        Some(files) => Payload::Open(files),
+        None => Payload::Files(args.files.clone()),
+    };
     let send = discovery.send(&target, &payload, Some(tx));
     tokio::pin!(send);
     // 멈춤 파일과 끊긴 링크도 올리기를 끝냅니다.

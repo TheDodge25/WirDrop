@@ -21,6 +21,9 @@ import android.graphics.Typeface;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbDeviceConnection;
 import android.hardware.usb.UsbManager;
+import android.net.LocalServerSocket;
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -29,6 +32,7 @@ import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
 import android.system.Os;
 import android.system.OsConstants;
+import android.text.TextUtils;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.Button;
@@ -53,6 +57,7 @@ import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Test app for WirDrop on Android with a USB Wi-Fi adapter.
@@ -95,8 +100,11 @@ public class MainActivity extends Activity {
     private EditText airdropOpts;
     private Button stop;
     private Button send;
-    /** The files of the next or current send, copied into our cache. */
-    private final List<File> outgoing = new ArrayList<>();
+    /** The files of the next or current send, open: the engine takes them from us (handOver). */
+    private final List<Outgoing> outgoing = new ArrayList<>();
+    /** Lines in the log on screen, which keeps the last LOG_LINES (the file keeps them all). */
+    private int logLines;
+    private static final int LOG_LINES = 400;
     private BluetoothLeAdvertiser advertiser;
     private AdvertiseCallback advertising;
     private volatile boolean running;
@@ -238,7 +246,22 @@ public class MainActivity extends Activity {
         if (!uris.isEmpty()) sendUris(uris);
     }
 
-    /** Copies the files into our cache (the engine takes paths), then sends them. */
+    /** A file to send: the name it arrives as, and the file, open for reading. */
+    private static final class Outgoing {
+        final String name;
+        final ParcelFileDescriptor file;
+
+        Outgoing(String name, ParcelFileDescriptor file) {
+            this.name = name;
+            this.file = file;
+        }
+    }
+
+    /**
+     * Opens the files and sends them. The engine reads them through what we opened, so nothing
+     * is copied first (a 2.3 GB video took 10 s, with nothing on screen) unless a file isn't a
+     * plain file (one streamed from the cloud, say).
+     */
     private void sendUris(List<Uri> uris) {
         if (running) {
             say("Busy: stop first, then send.");
@@ -249,29 +272,29 @@ public class MainActivity extends Activity {
             File dir = new File(getCacheDir(), "outgoing");
             File[] old = dir.listFiles();
             if (old != null) for (File f : old) f.delete();
-            dir.mkdirs();
-            List<File> files = new ArrayList<>();
+            List<Outgoing> files = new ArrayList<>();
+            List<String> names = new ArrayList<>();
             try {
                 for (Uri u : uris) {
-                    File f = new File(dir, uniqueName(dir, displayName(u)));
-                    try (InputStream in = getContentResolver().openInputStream(u);
-                         OutputStream out = new FileOutputStream(f)) {
-                        if (in == null) throw new java.io.IOException("can't open " + u);
-                        byte[] buf = new byte[1 << 16];
-                        int n;
-                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    String name = uniqueName(names, displayName(u));
+                    names.add(name);
+                    ParcelFileDescriptor f = getContentResolver().openFileDescriptor(u, "r");
+                    if (f == null) throw new java.io.IOException("can't open " + u);
+                    if (f.getStatSize() < 0) {
+                        f.close();
+                        f = copied(u, new File(dir, name));
                     }
-                    files.add(f);
-                    say("To send: " + f.getName() + " (" + String.format(Locale.ROOT, "%.2f", f.length() / 1e6) + " MB)");
+                    files.add(new Outgoing(name, f));
                 }
             } catch (Exception e) {
+                closeAll(files);
                 say("Couldn't read the files: " + e);
                 setRunning(false);
                 return;
             }
             ui.post(() -> {
                 synchronized (outgoing) {
-                    outgoing.clear();
+                    closeAll(outgoing);
                     outgoing.addAll(files);
                 }
                 setRunning(false);
@@ -282,7 +305,88 @@ public class MainActivity extends Activity {
                     requestPermissions(new String[]{Manifest.permission.BLUETOOTH_ADVERTISE}, ASK_BLUETOOTH);
                 }
             });
-        }, "copy").start();
+        }, "open").start();
+    }
+
+    /** Copies what u holds into f, saying how far it got, and opens the copy. */
+    private ParcelFileDescriptor copied(Uri u, File f) throws java.io.IOException {
+        f.getParentFile().mkdirs();
+        say("Copying " + f.getName() + " first (it isn't a plain file)...");
+        long done = 0, shown = 0;
+        try (InputStream in = getContentResolver().openInputStream(u);
+             OutputStream out = new FileOutputStream(f)) {
+            if (in == null) throw new java.io.IOException("can't open " + u);
+            byte[] buf = new byte[1 << 16];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+                done += n;
+                if (done - shown >= 200_000_000L) {
+                    shown = done;
+                    say(String.format(Locale.ROOT, "  %.0f MB copied", done / 1e6));
+                }
+            }
+        }
+        return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY);
+    }
+
+    /** Closes and forgets the files in list. */
+    private static void closeAll(List<Outgoing> list) {
+        for (Outgoing o : list) {
+            try {
+                o.file.close();
+            } catch (java.io.IOException ignored) {
+            }
+        }
+        list.clear();
+    }
+
+    /**
+     * Gives the engine the files to send, open, on the socket it connects to (see
+     * wirdrop::handoff): "WDF1", the number of files, and each one's name, with their
+     * descriptors attached. Only a process of ours may take them.
+     */
+    private void handOver(LocalServerSocket server, List<Outgoing> files, AtomicBoolean ended) {
+        try (LocalSocket s = server.accept()) {
+            // The job ended without the engine asking (and woke us up to say so).
+            if (ended.get()) return;
+            if (s.getPeerCredentials().getUid() != android.os.Process.myUid()) {
+                say("Something other than the engine asked for the files; not sending them.");
+                return;
+            }
+            java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+            java.io.DataOutputStream d = new java.io.DataOutputStream(b);
+            d.writeBytes("WDF1");
+            d.writeInt(files.size());
+            FileDescriptor[] fds = new FileDescriptor[files.size()];
+            for (int k = 0; k < files.size(); k++) {
+                byte[] name = files.get(k).name.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                d.writeInt(name.length);
+                d.write(name);
+                fds[k] = files.get(k).file.getFileDescriptor();
+            }
+            s.setFileDescriptorsForSend(fds);
+            // The descriptors travel with the message, which stays for the engine to read
+            // after we close our end.
+            OutputStream out = s.getOutputStream();
+            out.write(b.toByteArray());
+            out.flush();
+        } catch (java.io.IOException e) {
+            if (!ended.get()) say("Couldn't hand the files to the engine: " + e);
+        }
+    }
+
+    /** Ends handOver if the engine never asked: wakes its accept, then closes the socket. */
+    private static void endHandOver(LocalServerSocket server, String name, AtomicBoolean ended) {
+        ended.set(true);
+        try (LocalSocket wake = new LocalSocket()) {
+            wake.connect(new LocalSocketAddress(name));
+        } catch (java.io.IOException ignored) {
+        }
+        try {
+            server.close();
+        } catch (java.io.IOException ignored) {
+        }
     }
 
     @Override
@@ -307,13 +411,14 @@ public class MainActivity extends Activity {
         return last == null || last.isEmpty() ? "file" : last.replaceAll("[/\\\\\\x00:]", "_");
     }
 
-    private static String uniqueName(File dir, String name) {
-        if (!new File(dir, name).exists()) return name;
+    /** name, or "name (2)" and so on if taken already holds it. */
+    private static String uniqueName(List<String> taken, String name) {
+        if (!taken.contains(name)) return name;
         int dot = name.lastIndexOf('.');
         String base = dot > 0 ? name.substring(0, dot) : name, ext = dot > 0 ? name.substring(dot) : "";
         for (int k = 2; ; k++) {
             String n = base + " (" + k + ")" + ext;
-            if (!new File(dir, n).exists()) return n;
+            if (!taken.contains(n)) return n;
         }
     }
 
@@ -433,14 +538,14 @@ public class MainActivity extends Activity {
         new Thread(() -> runJob(d), "job").start();
     }
 
+    /** The abstract socket name the engine takes this send's files on (handOver). */
+    private String filesSocket = "";
+
     private List<String> command() {
         String lib = getApplicationInfo().nativeLibraryDir;
         List<String> cmd = new ArrayList<>();
         if (job == Job.SEND) {
-            cmd.addAll(Arrays.asList(lib + "/libwirdrop.so", "send"));
-            synchronized (outgoing) {
-                for (File f : outgoing) cmd.add(f.getAbsolutePath());
-            }
+            cmd.addAll(Arrays.asList(lib + "/libwirdrop.so", "send", "--files-socket", filesSocket));
             cmd.addAll(Arrays.asList("--fd-stdin", "--wake-external", "--wait", "90",
                     "--usbfwd", lib + "/libusbfwd.so",
                     "--state", new File(getFilesDir(), "state").getAbsolutePath(),
@@ -508,6 +613,35 @@ public class MainActivity extends Activity {
         }
         boolean airdrop = job == Job.AIRDROP || job == Job.SEND;
         boolean sending = job == Job.SEND;
+        LocalServerSocket server = null;
+        AtomicBoolean handOverEnded = new AtomicBoolean();
+        if (sending) {
+            List<Outgoing> files;
+            synchronized (outgoing) {
+                files = new ArrayList<>(outgoing);
+            }
+            if (files.isEmpty()) {
+                say("Nothing to send: pick the files again.");
+                conn.close();
+                setRunning(false);
+                return;
+            }
+            byte[] tag = new byte[16];
+            new SecureRandom().nextBytes(tag);
+            StringBuilder name = new StringBuilder("wirdrop-files-");
+            for (byte t : tag) name.append(String.format(Locale.ROOT, "%02x", t));
+            filesSocket = name.toString();
+            try {
+                server = new LocalServerSocket(filesSocket);
+            } catch (java.io.IOException e) {
+                say("error: " + e);
+                conn.close();
+                setRunning(false);
+                return;
+            }
+            LocalServerSocket sv = server;
+            new Thread(() -> handOver(sv, files, handOverEnded), "handoff").start();
+        }
         if (airdrop) {
             stopFile().delete();
             ui.post(() -> getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON));
@@ -546,7 +680,8 @@ public class MainActivity extends Activity {
                 while ((line = r.readLine()) != null) {
                     w.write(line + "\n");
                     w.flush();
-                    say(line);
+                    // Packet traces go to the file only: on screen they slowed it down.
+                    if (!line.contains(" DEBUG ")) say(line);
                 }
             }
             String end = "exit " + p.waitFor();
@@ -560,6 +695,12 @@ public class MainActivity extends Activity {
                 if (current == p) current = null;
             }
             conn.close();
+            if (server != null) {
+                endHandOver(server, filesSocket, handOverEnded);
+                synchronized (outgoing) {
+                    closeAll(outgoing);
+                }
+            }
             if (sending) ui.post(this::stopWake);
             if (airdrop) ui.post(() -> getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON));
             setRunning(false);
@@ -581,6 +722,14 @@ public class MainActivity extends Activity {
     private void say(String s) {
         ui.post(() -> {
             log.append(s + "\n");
+            // Every line redraws all of it, so keep the last LOG_LINES.
+            if (++logLines > LOG_LINES + LOG_LINES / 4) {
+                CharSequence t = log.getText();
+                int cut = 0;
+                for (int k = 0; k < logLines - LOG_LINES; k++) cut = TextUtils.indexOf(t, '\n', cut) + 1;
+                log.setText(t.subSequence(cut, t.length()));
+                logLines = LOG_LINES;
+            }
             scroll.post(() -> scroll.fullScroll(ScrollView.FOCUS_DOWN));
         });
     }
