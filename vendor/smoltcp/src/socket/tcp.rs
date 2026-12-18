@@ -159,7 +159,12 @@ const RTTE_MIN_RTO: u32 = 300;
 
 // RFC 6298 (2.5) A maximum value MAY be placed on RTO provided it is at least 60
 // seconds
-const RTTE_MAX_RTO: u32 = 60_000;
+//
+// WirDrop: 2 s. Our peer is one hop away on a link-local AWDL link with round trips of a few
+// ms; what keeps it from answering is being off the channel or idle, which a long backoff only
+// prolongs. A stalled upload to an iPad that stayed in range sat 10 s, then 19 s, between
+// resends until the send timed out (phone29 log).
+const RTTE_MAX_RTO: u32 = 2_000;
 
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -8779,10 +8784,11 @@ mod test {
             }
         );
 
-        recv_nothing!(s, time 6999);
+        // WirDrop: the third probe 2 s after the second, the ceiling, not 4 s.
+        recv_nothing!(s, time 4999);
         recv!(
             s,
-            time 7000,
+            time 5000,
             [TcpRepr {
                 seq_number: LOCAL_SEQ + 1,
                 ack_number: Some(REMOTE_SEQ + 1),
@@ -9917,9 +9923,13 @@ mod test {
             2076, 2060, 2048, 2036, 2028, 2024, 2020, 2016, 2012, 2012,
         ];
 
+        // WirDrop: the ceiling of 2 s holds these down.
         for &rto in rtos {
             r.sample(2000);
-            assert_eq!(r.retransmission_timeout(), Duration::from_millis(rto));
+            assert_eq!(
+                r.retransmission_timeout(),
+                Duration::from_millis(rto.min(RTTE_MAX_RTO) as u64)
+            );
         }
     }
 

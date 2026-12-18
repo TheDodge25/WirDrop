@@ -37,6 +37,8 @@ Sending a 20 MB video to an iPad took 6.4 s, with three pauses of about 1.3 s. E
 - **Karn's rule** for the new resends: no round-trip sample across one.
 - **The retransmission timeout's floor is 300 ms**, not 1 s: Linux uses 200 ms, plus room for an
   AWDL peer's 100-200 ms away from the channel.
+- **The retransmission timeout's ceiling is 2 s**, not 60 s: a stalled upload to an iPad that
+  stayed in range waited 10 s, then 19 s, between resends until the send timed out.
 - `ack_all` counts what was sent before a timeout rewound the resend, so the retransmission timer
   doesn't stop while that data is still unacknowledged.
 - `reset()` clears the duplicate ACK count and a pending fast retransmit, besides the new state.
