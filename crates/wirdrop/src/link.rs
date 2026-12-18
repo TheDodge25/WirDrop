@@ -83,7 +83,10 @@ impl LinkConfig {
             air_in_flight: AIR_IN_FLIGHT,
             ..LinkConfig::usb(name, mac, usbfwd_exe, PathBuf::new())
         };
-        cfg.tuning.follow_far = true;
+        // Off for now: the same 269.90 MB video took 55.6 s on 0.7.8 (8 hardware retries, no far
+        // follow), 68.1 s on 0.8.0 and 64.9 s on 0.8.1 (32 retries, far follow with 18.8 and
+        // 5.0 ms hops). This build has 32 retries alone, to tell which of the two costs the time.
+        cfg.tuning.follow_far = false;
         cfg
     }
 }
