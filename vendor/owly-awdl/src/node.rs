@@ -272,6 +272,8 @@ const FOLLOW_CHECK_US: u64 = 50_000;
 /// to us the node still stays where that peer is.
 const ROAM_CHECK_US: u64 = 250_000;
 const ROAM_DWELL_US: u64 = 5_000_000;
+/// The same between primary channels of one 80 MHz, a move that costs the radio about 1 ms.
+const ROAM_DWELL_NEAR_US: u64 = 1_000_000;
 pub const ROAM_IDLE_US: u64 = 20_000_000;
 /// Unicast packets waiting for their peer's slot at most. Beyond it the
 /// oldest is dropped, so a host should stop handing in packets while
@@ -307,17 +309,22 @@ fn is_tcp(p: &Ipv6Packet) -> bool {
 
 /// Counts a packet to or from `peer` toward its bulk transfer, if it's a full-size TCP segment.
 /// [Config::roam]: where to move our own channel `home` to, given the sequence of the peer that
-/// sends to us: the peer's most used primary channel in the 80 MHz of `blocks` where it spends
-/// more slots than in ours. None: stay.
+/// sends to us: the primary channel of `blocks` where it spends the most slots, if that is more
+/// than it spends on ours. None: stay.
+///
+/// The primary channel, not only its 80 MHz: unicast waits for a slot where both are on the same
+/// channel ([Node::same_channel]), so on 48 while an iPad spends its 36-48 slots on 44 we could
+/// send it nothing at all (phone14 log: an AirDrop accept that never came).
 fn roam_target(blocks: &[Vec<Channel>], home: Channel, theirs: &Sequence) -> Option<Channel> {
-    let slots_on = |cs: &[Channel]| (0..SLOTS).filter(|&i| cs.iter().any(|c| c.0 == theirs.channel(i))).count();
-    let here = slots_on(blocks.iter().find(|b| b.contains(&home)).map_or(&[home][..], |b| &b[..]));
-    let (block, n) = blocks.iter().map(|b| (b, slots_on(b))).max_by_key(|&(_, n)| n)?;
-    if n <= here {
-        return None;
-    }
+    let slots_on = |c: Channel| (0..SLOTS).filter(|&i| theirs.channel(i) == c.0).count();
     // The first of the most used, so ties go to the lower channel.
-    block.iter().copied().rev().max_by_key(|&c| slots_on(&[c]))
+    let to = blocks.iter().flatten().copied().rev().max_by_key(|&c| slots_on(c))?;
+    (slots_on(to) > slots_on(home)).then_some(to)
+}
+
+/// Whether two channels share one of `blocks`' 80 MHz.
+fn same_block(blocks: &[Vec<Channel>], a: Channel, b: Channel) -> bool {
+    blocks.iter().any(|blk| blk.contains(&a) && blk.contains(&b))
 }
 
 fn note_bulk(peer: &mut Peer, packet: &Ipv6Packet, now: Time) {
@@ -924,7 +931,8 @@ impl Node {
             return;
         }
         self.next_roam = now.plus(ROAM_CHECK_US);
-        if self.roamed_at.is_some_and(|t| now.since(t) < ROAM_DWELL_US) {
+        let since = self.roamed_at.map_or(u64::MAX, |t| now.since(t));
+        if since < ROAM_DWELL_NEAR_US {
             return;
         }
         let talking = |p: &&Peer| p.valid && p.sequence.is_some() && p.last_to_us.is_some_and(|t| now.since(t) < ROAM_IDLE_US);
@@ -937,9 +945,19 @@ impl Node {
             Some(theirs) => roam_target(&self.cfg.roam, self.cfg.radio.channel, &theirs),
             None => Some(self.origin),
         };
+        let home = self.cfg.radio.channel;
         if let Some(to) = to
-            && to != self.cfg.radio.channel
+            && to != home
         {
+            let near = same_block(&self.cfg.roam, to, home);
+            // Within the 80 MHz, following ([Config::follow]) already covers the peer's other
+            // channels during a transfer.
+            if near && self.follow.is_some() {
+                return;
+            }
+            if !near && since < ROAM_DWELL_US {
+                return;
+            }
             self.move_home(now, to, out);
         }
     }

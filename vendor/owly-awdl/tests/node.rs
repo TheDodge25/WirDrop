@@ -308,6 +308,49 @@ fn a_fixed_radio_moves_to_where_the_peer_sending_to_it_spends_its_slots() {
     assert_eq!(n.stats().roams, 2);
 }
 
+/// Config::roam picks the primary channel, not only the 80 MHz: an iPad that spent a moment on 48
+/// and then all its 36-48 slots on 44 left us on 48 with no slot to send in (phone14 log). Within
+/// one 80 MHz we move after a second, not five.
+#[test]
+fn a_roaming_radio_moves_to_the_primary_channel_the_peer_uses_within_its_80_mhz() {
+    let radio = RadioConstraints {
+        channel: Channel(149),
+        presence: Presence::Fixed,
+    };
+    let mut cfg = Config::new(US, "owly", radio);
+    cfg.follow = vec![Channel(153), Channel(157), Channel(161)];
+    cfg.roam = vec![[36, 40, 44, 48].map(Channel).to_vec(), [149, 153, 157, 161].map(Channel).to_vec()];
+    let mut n = Node::new(cfg, START);
+    let tunes = |a: &[Action]| a.iter().filter_map(|a| match a { Action::Tune(c) => Some(c.0), _ => None }).collect::<Vec<_>>();
+    // A moment of its schedule with more slots on 48 than on 44, as it answered us.
+    let on_48 = seq([44, 44, 149, 48, 48, 48, 48, 48, 6, 149, 44, 149, 149, 149, 48, 48]);
+    let t = meet(&mut n, &on_48);
+    let t = t.plus(400_000);
+    let mut tt = tunes(&feed(&mut n, t, &data_from_phone(&tcp_syn())));
+    let t = t.plus(300_000);
+    tt.extend(tunes(&tick(&mut n, t)));
+    assert_eq!(tt, [48]);
+    assert_eq!(n.channel(), Channel(48));
+
+    // Then all of its 36-48 slots on 44: on 48 we share none with it.
+    let idle = seq([44, 44, 149, 0, 0, 0, 0, 0, 6, 149, 44, 0, 0, 0, 0, 0]);
+    let mut moved = None;
+    for k in 1..=40u64 {
+        let at = t.plus(k * 100_000);
+        let mut tt = tunes(&feed(&mut n, at, &phone_frame(subtype::PSF, &idle, 400, 64)));
+        tt.extend(tunes(&tick(&mut n, at.plus(1_000))));
+        if tt.contains(&44) {
+            moved.get_or_insert(k * 100);
+        }
+    }
+    // The move to 48 was 300 ms before t: the 1 s dwell, and a check every 250 ms.
+    let ms = moved.expect("moves to 44");
+    assert!((700..=1_000).contains(&ms), "after the 1 s dwell, not 5 s: {ms} ms after t");
+    assert_eq!(n.channel(), Channel(44));
+    assert_eq!(n.sequence().channels(), [44; SLOTS]);
+    assert_eq!(n.stats().roams, 2);
+}
+
 // spec: AWDL-12
 #[test]
 fn a_fixed_radio_advertises_its_channel_in_every_slot() {
