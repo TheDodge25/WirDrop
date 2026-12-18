@@ -90,6 +90,9 @@ pub struct Link {
     _timer: TimerPeriod,
     /// Where nothing resets the link's IPv6 (the in-app stack), keeps [Link::ipv6_resets] open.
     _resets_tx: Option<watch::Sender<u64>>,
+    /// Ends the in-app stack's TCP on stop.
+    #[cfg(not(windows))]
+    resetter: crate::usernet::Resetter,
 }
 
 impl Link {
@@ -134,9 +137,12 @@ impl Link {
         // The in-app stack starts at once (call this within the app's tokio runtime, which runs
         // it: spawn_blocking does); only the adapter takes time.
         #[cfg(not(windows))]
+        let resetter;
+        #[cfg(not(windows))]
         let (netif, usbfwd, interface, resets, resets_tx) = {
             let usbfwd = Usbfwd::start(&usb, cfg.mac, cfg.channel)?;
             let (net, addr, netif) = crate::usernet::start(cfg.mac, cfg.mtu);
+            resetter = netif.resetter();
             let (resets_tx, resets) = watch::channel(0);
             (netif, usbfwd, Interface { index: 0, addr, net }, resets, Some(resets_tx))
         };
@@ -174,6 +180,8 @@ impl Link {
             interface,
             _timer: timer,
             _resets_tx: resets_tx,
+            #[cfg(not(windows))]
+            resetter,
         })
     }
 
@@ -205,16 +213,21 @@ impl Link {
         None
     }
 
-    /// Resets every open TCP connection on the in-app stack and gives the resets `grace` to go
-    /// out before the link is stopped. An OS does this for a process that exits (so on Windows
-    /// there's nothing to do); without it an iPad kept an upload we had stopped open, and took
-    /// our next connections for it. Returns how many connections were open.
+    /// Resets every open TCP connection on the in-app stack, ahead of what is still queued for
+    /// the air, and gives the resets `grace` to go out before the link is stopped. An OS does
+    /// this for a process that exits (so on Windows there's nothing to do); without it an iPad
+    /// kept an upload we had stopped open, and ignored our next requests. For the end of a link:
+    /// no TCP but the resets goes out after it. Returns how many connections were open.
     pub async fn reset_connections(&self, grace: std::time::Duration) -> usize {
         #[cfg(not(windows))]
         if let Net::User(net) = &self.interface.net {
-            let open = net.abort_tcp();
+            let open = self.resetter.reset(net).await;
             if open > 0 {
                 tokio::time::sleep(grace).await;
+            }
+            let dropped = self.resetter.dropped();
+            if dropped > 0 {
+                tracing::info!("{dropped} queued TCP segments dropped ahead of the resets");
             }
             return open;
         }

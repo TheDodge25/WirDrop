@@ -15,7 +15,9 @@ use std::io;
 use std::net::Ipv6Addr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use futures::{Sink, Stream};
 use owly_airdrop::driver::net::Net;
@@ -38,6 +40,12 @@ const QUEUE: usize = 4096;
 /// never-waiting queue is back, with its drops counted.
 const TO_AIR: usize = 4096;
 
+/// Room [Resetter::reset] waits for in the queue to the node before it resets the connections:
+/// a reset that finds the queue full is dropped like any packet.
+const RESET_ROOM: usize = 64;
+/// How long it waits for that room at most (the node takes nothing while the peer is away).
+const ROOM_WAIT: Duration = Duration::from_secs(1);
+
 /// Starts a stack with our link-local address (the AWDL MAC's modified EUI-64) and returns it as
 /// owly-airdrop's Net, that address, and the node's end. Call it within a tokio runtime, which
 /// runs the stack.
@@ -48,6 +56,10 @@ pub fn start(mac: [u8; 6], mtu: u32) -> (Net, Ipv6Addr, UserNetif) {
     let mut caps = DeviceCapabilities::default();
     caps.medium = Medium::Ip;
     caps.max_transmission_unit = mtu as usize;
+    let resetter = Resetter {
+        flush: Arc::default(),
+        to_air: stack_tx.downgrade(),
+    };
     let device = StackEnd {
         rx: stack_rx,
         tx: stack_tx,
@@ -86,6 +98,7 @@ pub fn start(mac: [u8; 6], mtu: u32) -> (Net, Ipv6Addr, UserNetif) {
             mac,
             pending: VecDeque::new(),
             trace: Trace::default(),
+            resetter,
         },
     )
 }
@@ -109,12 +122,62 @@ pub struct UserNetif {
     /// Our own answers (Neighbor Advertisements), sent before the stack's next packet.
     pending: VecDeque<Vec<u8>>,
     trace: Trace,
+    resetter: Resetter,
 }
 
 impl UserNetif {
+    /// Ends this link's TCP: see [Resetter]. Take it before the node takes this end.
+    pub fn resetter(&self) -> Resetter {
+        self.resetter.clone()
+    }
+
     fn outgoing(&mut self, data: Vec<u8>) -> Option<Ipv6Packet> {
+        if self.resetter.flush.on.load(Ordering::Acquire) && tcp_flags(&data).is_some_and(|f| f & RST == 0) {
+            self.resetter.flush.dropped.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
         self.trace.packet(Dir::Out, &data);
         Ipv6Packet::from_ip(data)
+    }
+}
+
+/// Resets every TCP connection on the in-app stack and drops the TCP segments still queued for
+/// the air, so the resets don't wait behind them: on a stopped upload that was megabytes, which
+/// the peer would only have thrown away, and a reset the peer never got left it holding the
+/// upload (an iPad then ignored our next requests). For the end of a link only: no TCP but
+/// resets goes out after it.
+#[derive(Clone)]
+pub struct Resetter {
+    flush: Arc<Flush>,
+    to_air: mpsc::WeakSender<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct Flush {
+    on: AtomicBool,
+    /// TCP segments dropped from the queue to the air.
+    dropped: AtomicU64,
+}
+
+impl Resetter {
+    /// Starts dropping queued TCP, waits (up to [ROOM_WAIT]) for room in the queue to the node,
+    /// and resets every connection on `net`. Returns how many were open.
+    pub async fn reset(&self, net: &tokio_smoltcp::Net) -> usize {
+        self.flush.on.store(true, Ordering::Release);
+        let deadline = Instant::now() + ROOM_WAIT;
+        while let Some(tx) = self.to_air.upgrade() {
+            if tx.capacity() >= RESET_ROOM || Instant::now() >= deadline {
+                break;
+            }
+            drop(tx);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        net.abort_tcp()
+    }
+
+    /// TCP segments dropped from the queue to the air since [Resetter::reset].
+    pub fn dropped(&self) -> u64 {
+        self.flush.dropped.load(Ordering::Relaxed)
     }
 }
 
@@ -214,9 +277,16 @@ impl AsyncDevice for StackEnd {
 
 const ICMPV6: u8 = 58;
 const TCP: u8 = 6;
+/// The RST bit of a TCP header's flags byte.
+const RST: u8 = 0x04;
 const UDP: u8 = 17;
 const NS: u8 = 135;
 const NA: u8 = 136;
+
+/// The flags of `ip`'s TCP header, if it is a TCP segment (smoltcp adds no extension headers).
+fn tcp_flags(ip: &[u8]) -> Option<u8> {
+    (ip.len() >= 40 + 20 && ip[0] >> 4 == 6 && ip[6] == TCP).then(|| ip[40 + 13])
+}
 
 /// Our answer to a Neighbor Solicitation for `addr` (RFC 4861 7.2.4), if `ip` is one: solicited
 /// and override, with our link-layer address. To all nodes if it came from the unspecified

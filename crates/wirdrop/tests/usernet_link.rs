@@ -148,3 +148,42 @@ async fn aborting_tells_the_peer_at_once() {
     let ended = tokio::time::timeout(Duration::from_secs(2), b.read(&mut buf)).await;
     assert!(matches!(ended, Ok(Ok(0)) | Ok(Err(_))), "the peer still thinks it's open: {ended:?}");
 }
+
+/// Stopping in the middle of an upload: the reset reaches the peer at once, not after the
+/// hundreds of milliseconds of data still queued for the air (which the peer would only throw
+/// away). Its sequence number is past the data the peer got, so the peer (smoltcp here, an
+/// iPad on the phone) may first answer with an ACK, which the stack answers with an exact reset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resets_go_out_ahead_of_a_queued_upload() {
+    let (net_a, _, netif_a) = stack([0x02, 0, 0, 0, 0, 0x2a]);
+    let (net_b, addr_b, netif_b) = stack([0x02, 0, 0, 0, 0, 0x2b]);
+    let resetter = netif_a.resetter();
+    tokio::spawn(link(netif_a, netif_b, Arc::default()));
+    let to = SocketAddr::V6(SocketAddrV6::new(addr_b, 8772, 0, 0));
+    let mut listener = net_b.tcp_bind(to).await.unwrap();
+    let (a, b) = tokio::join!(net_a.tcp_connect(to), listener.accept());
+    let mut a = a.unwrap();
+    let (mut b, _) = b.unwrap();
+    tokio::spawn(async move {
+        let _ = a.write_all(&vec![0x5a; BYTES]).await;
+    });
+    // Well into the upload, with the queue to the air as deep as it gets.
+    let mut buf = vec![0u8; 1 << 16];
+    let mut got = 0;
+    while got < 4 << 20 {
+        got += b.read(&mut buf).await.unwrap();
+    }
+
+    let stopped = Instant::now();
+    assert_eq!(resetter.reset(&net_a).await, 1);
+    let ended = loop {
+        match tokio::time::timeout(Duration::from_secs(3), b.read(&mut buf)).await {
+            Ok(Ok(0) | Err(_)) => break stopped.elapsed(),
+            Ok(Ok(_)) => continue,
+            Err(_) => panic!("the peer still thinks the upload is on"),
+        }
+    };
+    println!("the peer saw the reset after {ended:?}; {} queued segments dropped", resetter.dropped());
+    assert!(resetter.dropped() > 100, "only {} segments were queued", resetter.dropped());
+    assert!(ended < Duration::from_millis(150), "the reset took {ended:?}");
+}

@@ -2831,6 +2831,11 @@ impl<'a> Socket<'a> {
             // with a specified endpoint, it means that the socket was aborted.
             State::Closed => {
                 repr.control = TcpControl::Rst;
+                // WirDrop: at the highest sequence number sent, not below it while a timeout's
+                // resend is rewound. A peer that follows RFC 5961 (Apple's do) drops a reset below
+                // its window without a word; one in the window it answers with an ACK, and the
+                // stack answers that with a reset at exactly the number the peer expects.
+                repr.seq_number = self.high_sent();
             }
 
             // We never transmit anything in the LISTEN state.
@@ -5724,6 +5729,41 @@ mod test {
                 ..RECV_TEMPL
             }]
         );
+    }
+
+    // WirDrop: a reset sent while a timeout's resend is rewound goes at the highest sequence
+    // number sent. At the rewound one it would be below the window of a peer that got the later
+    // data, and Apple's stack drops those without a word.
+    #[test]
+    fn test_abort_during_timeout_resend_resets_at_highest_sent() {
+        let mut s = socket_established();
+        s.remote_mss = 6;
+        s.send_slice(b"abcdef012345").unwrap();
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"abcdef"[..],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 6,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"012345"[..],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 1000, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"abcdef"[..],
+            ..RECV_TEMPL
+        }));
+        s.abort();
+        recv!(s, time 1000, Ok(TcpRepr {
+            control:    TcpControl::Rst,
+            seq_number: LOCAL_SEQ + 1 + 12,
+            ack_number: Some(REMOTE_SEQ + 1),
+            ..RECV_TEMPL
+        }));
     }
 
     #[test]
