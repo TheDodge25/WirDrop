@@ -16,7 +16,7 @@ pub use smoltcp;
 use smoltcp::{
     iface::{Config, Interface, Routes},
     time::{Duration, Instant},
-    wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, IpProtocol, IpVersion},
+    wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, IpProtocol, IpVersion},
 };
 pub use socket::{RawSocket, TcpListener, TcpStream, UdpSocket};
 pub use socket_allocator::BufferSize;
@@ -179,6 +179,22 @@ impl Net {
             }
         }
         self.reactor.notify();
+        open
+    }
+
+    /// The local and remote ends of every open TCP connection: those not closed, listening or
+    /// in TIME-WAIT.
+    pub fn tcp_connections(&self) -> Vec<(IpEndpoint, IpEndpoint)> {
+        use smoltcp::socket::{Socket, tcp::State};
+        let mut open = Vec::new();
+        for (_, socket) in self.reactor.socket_allocator().sockets().lock().iter() {
+            if let Socket::Tcp(tcp) = socket
+                && !matches!(tcp.state(), State::Closed | State::Listen | State::TimeWait)
+                && let (Some(local), Some(remote)) = (tcp.local_endpoint(), tcp.remote_endpoint())
+            {
+                open.push((local, remote));
+            }
+        }
         open
     }
 

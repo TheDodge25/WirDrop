@@ -2,6 +2,8 @@
 use std::io;
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::PathBuf;
+#[cfg(not(windows))]
+use std::sync::Arc;
 
 use owly_awdl::driver::{self, Running};
 use owly_awdl::{MacAddr, PeerInfo};
@@ -35,6 +37,11 @@ pub struct LinkConfig {
     pub wintun_dll: PathBuf,
     pub interface_name: String,
     pub mtu: u32,
+    /// In-app stack only: a file that lists its open TCP connections while the link runs. A link
+    /// started after a crash or a kill closes those a peer may still hold (an iPad we were
+    /// sending to otherwise ignored our next requests): see
+    /// [crate::usernet::Resetter::close_leftovers]. Kept in the state folder.
+    pub connections_file: Option<PathBuf>,
 }
 
 impl LinkConfig {
@@ -52,6 +59,7 @@ impl LinkConfig {
             mtu: netif::MTU,
             #[cfg(not(windows))]
             mtu: MTU,
+            connections_file: None,
         }
     }
 
@@ -93,6 +101,9 @@ pub struct Link {
     /// Ends the in-app stack's TCP on stop.
     #[cfg(not(windows))]
     resetter: crate::usernet::Resetter,
+    /// Keeps [LinkConfig::connections_file].
+    #[cfg(not(windows))]
+    keeper: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Link {
@@ -137,12 +148,27 @@ impl Link {
         // The in-app stack starts at once (call this within the app's tokio runtime, which runs
         // it: spawn_blocking does); only the adapter takes time.
         #[cfg(not(windows))]
-        let resetter;
+        let (resetter, keeper);
         #[cfg(not(windows))]
         let (netif, usbfwd, interface, resets, resets_tx) = {
             let usbfwd = Usbfwd::start(&usb, cfg.mac, cfg.channel)?;
             let (net, addr, netif) = crate::usernet::start(cfg.mac, cfg.mtu);
             resetter = netif.resetter();
+            keeper = match (&net, cfg.connections_file.clone()) {
+                (Net::User(user), Some(path)) => {
+                    let leftovers = crate::usernet::read_connections(&path);
+                    if !leftovers.is_empty() {
+                        tracing::info!(
+                            "closing {} TCP connection(s) open when the last run ended, if the peer still holds them",
+                            leftovers.len()
+                        );
+                        let close = resetter.clone().close_leftovers(Arc::downgrade(user), addr, leftovers.clone());
+                        tokio::spawn(close);
+                    }
+                    Some(crate::usernet::keep_connections(Arc::downgrade(user), addr, path, leftovers))
+                }
+                _ => None,
+            };
             let (resets_tx, resets) = watch::channel(0);
             (netif, usbfwd, Interface { index: 0, addr, net }, resets, Some(resets_tx))
         };
@@ -182,6 +208,8 @@ impl Link {
             _resets_tx: resets_tx,
             #[cfg(not(windows))]
             resetter,
+            #[cfg(not(windows))]
+            keeper,
         })
     }
 
@@ -221,6 +249,10 @@ impl Link {
     pub async fn reset_connections(&self, grace: std::time::Duration) -> usize {
         #[cfg(not(windows))]
         if let Net::User(net) = &self.interface.net {
+            // The list keeps what was open, so the next run probes it in case a reset was lost.
+            if let Some(keeper) = &self.keeper {
+                keeper.abort();
+            }
             let open = self.resetter.reset(net).await;
             if open > 0 {
                 tokio::time::sleep(grace).await;
@@ -241,6 +273,10 @@ impl Link {
 
 impl Drop for Link {
     fn drop(&mut self) {
+        #[cfg(not(windows))]
+        if let Some(keeper) = self.keeper.take() {
+            keeper.abort();
+        }
         if let Some(node) = self.node.take() {
             node.stop();
         }

@@ -11,13 +11,15 @@
 //! entry for us. With `wirdrop::usernet=debug` it also logs the packets of each connection's
 //! start and end, and every TCP resend we make.
 use std::collections::{HashMap, VecDeque};
-use std::io;
-use std::net::Ipv6Addr;
+use std::net::{IpAddr, Ipv6Addr};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+use std::{fmt, io};
 
 use futures::{Sink, Stream};
 use owly_airdrop::driver::net::Net;
@@ -193,6 +195,179 @@ impl Resetter {
     pub fn dropped(&self) -> u64 {
         self.flush.dropped.load(Ordering::Relaxed)
     }
+
+    /// Sends the peer of each of `conns` two [probe]s from `addr`, ahead of the queued data.
+    /// Returns how many went into the queue.
+    pub fn probe(&self, addr: Ipv6Addr, conns: &[Conn]) -> usize {
+        let Some(tx) = self.to_air.upgrade() else {
+            return 0;
+        };
+        let mut sent = 0;
+        for &conn in conns {
+            let r = random_seed();
+            let (seq, ack) = (r as u32, (r >> 32) as u32);
+            // Numbers half the space apart: a peer's window can hold one sequence number at
+            // most, and one acknowledgment number is ahead of all it has sent. A peer that checks
+            // the sequence number first (BSD, so an iPad) answers either; one that checks the
+            // acknowledgment first (smoltcp) ignores one behind what it has sent as a duplicate.
+            const HALF: u32 = 0x8000_0000;
+            for (seq, ack) in [(seq, ack), (seq ^ HALF, ack ^ HALF)] {
+                sent += usize::from(tx.try_send(probe(addr, conn, seq, ack)).is_ok());
+            }
+        }
+        sent
+    }
+
+    /// Closes the connections that a run before this one left open: it crashed or was killed,
+    /// so it sent no resets, and a peer it was sending to waits on (an iPad then ignored our
+    /// next requests). [probe]s each at [PROBE_AT] after the start, since the peer has to find
+    /// us on the air again first, unless the stack has that connection open again. A peer that
+    /// closed it long ago answers with a reset, which the stack ignores.
+    pub async fn close_leftovers(self, net: Weak<tokio_smoltcp::Net>, addr: Ipv6Addr, conns: Vec<Conn>) {
+        let start = tokio::time::Instant::now();
+        for at in PROBE_AT {
+            tokio::time::sleep_until(start + at).await;
+            let Some(net) = net.upgrade() else { return };
+            let open = connections(&net, addr);
+            let stale: Vec<Conn> = conns.iter().copied().filter(|c| !open.contains(c)).collect();
+            self.probe(addr, &stale);
+        }
+    }
+}
+
+/// When [Resetter::close_leftovers] probes, from the start of the link: the first after the
+/// node is up, the rest while an iPad finds us again (seconds; longer if it was busy).
+const PROBE_AT: [Duration; 6] = [
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
+
+/// A TCP connection of the in-app stack: our port, and the peer's address and port. Written
+/// one to a line as `ours [peer]:theirs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Conn {
+    pub ours: u16,
+    pub peer: Ipv6Addr,
+    pub theirs: u16,
+}
+
+impl fmt::Display for Conn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} [{}]:{}", self.ours, self.peer, self.theirs)
+    }
+}
+
+impl FromStr for Conn {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Conn, ()> {
+        let (ours, peer) = s.trim().split_once(' ').ok_or(())?;
+        let (addr, theirs) = peer.strip_prefix('[').and_then(|p| p.split_once("]:")).ok_or(())?;
+        Ok(Conn {
+            ours: ours.parse().map_err(|_| ())?,
+            peer: addr.parse().map_err(|_| ())?,
+            theirs: theirs.parse().map_err(|_| ())?,
+        })
+    }
+}
+
+/// The open TCP connections on `net` from `addr`, sorted.
+pub fn connections(net: &tokio_smoltcp::Net, addr: Ipv6Addr) -> Vec<Conn> {
+    let mut conns: Vec<Conn> = net
+        .tcp_connections()
+        .into_iter()
+        .filter_map(|(ours, theirs)| match (IpAddr::from(ours.addr), IpAddr::from(theirs.addr)) {
+            (IpAddr::V6(a), IpAddr::V6(peer)) if a == addr => Some(Conn {
+                ours: ours.port,
+                peer,
+                theirs: theirs.port,
+            }),
+            _ => None,
+        })
+        .collect();
+    conns.sort();
+    conns.dedup();
+    conns
+}
+
+/// The connections listed in `path`, as [keep_connections] keeps it; none if there's no file.
+pub fn read_connections(path: &Path) -> Vec<Conn> {
+    std::fs::read_to_string(path)
+        .map(|text| text.lines().filter_map(|l| l.parse().ok()).collect())
+        .unwrap_or_default()
+}
+
+/// How often [keep_connections] looks at the stack's connections.
+const KEEP_EVERY: Duration = Duration::from_secs(1);
+
+/// Keeps `path` listing the open TCP connections on `net` from `addr` until `net` is gone or the
+/// task is aborted, so that if this run crashes or is killed, the next can close those a peer
+/// still holds ([Resetter::close_leftovers]). `leftovers`, the last run's, stay on the list while
+/// they are probed. Abort it before resetting the connections on a stop: the list then keeps
+/// them, and the next run probes them in case a reset was lost.
+pub fn keep_connections(net: Weak<tokio_smoltcp::Net>, addr: Ipv6Addr, path: PathBuf, leftovers: Vec<Conn>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let probed_until = tokio::time::Instant::now() + PROBE_AT[PROBE_AT.len() - 1];
+        let tmp = path.with_extension("tmp");
+        let (mut written, mut warned) = (None, false);
+        let mut tick = tokio::time::interval(KEEP_EVERY);
+        loop {
+            tick.tick().await;
+            let Some(stack) = net.upgrade() else { return };
+            let mut conns = connections(&stack, addr);
+            drop(stack);
+            if tokio::time::Instant::now() < probed_until {
+                conns.extend(&leftovers);
+                conns.sort();
+                conns.dedup();
+            }
+            if written.as_ref() == Some(&conns) {
+                continue;
+            }
+            let text: String = conns.iter().map(|c| format!("{c}\n")).collect();
+            let wrote = async {
+                tokio::fs::write(&tmp, text).await?;
+                tokio::fs::rename(&tmp, &path).await
+            };
+            match wrote.await {
+                Ok(()) => written = Some(conns),
+                Err(e) if !warned => {
+                    tracing::warn!("can't keep the open connections in {}: {e}", path.display());
+                    warned = true;
+                }
+                Err(_) => {}
+            }
+        }
+    })
+}
+
+/// A bare ACK from `addr` on `conn` with sequence and acknowledgment numbers that the peer,
+/// if it still holds the connection, won't accept. It answers with an ACK that carries the
+/// sequence number it expects next (RFC 9293 3.10.7.4; a challenge ACK in RFC 5961), and the
+/// stack, which no longer has the connection, answers that with a reset at exactly that number,
+/// which the peer takes. Unlike a reset of ours, it needs no sequence number from the old run.
+fn probe(addr: Ipv6Addr, conn: Conn, seq: u32, ack: u32) -> Vec<u8> {
+    let mut p = vec![0u8; 40 + 20];
+    p[0] = 0x60;
+    p[4..6].copy_from_slice(&20u16.to_be_bytes());
+    p[6] = TCP;
+    p[7] = 64;
+    p[8..24].copy_from_slice(&addr.octets());
+    p[24..40].copy_from_slice(&conn.peer.octets());
+    let tcp = &mut p[40..];
+    tcp[0..2].copy_from_slice(&conn.ours.to_be_bytes());
+    tcp[2..4].copy_from_slice(&conn.theirs.to_be_bytes());
+    tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+    tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+    tcp[12] = 5 << 4;
+    tcp[13] = ACK;
+    tcp[14..16].copy_from_slice(&1024u16.to_be_bytes());
+    let sum = checksum(&addr, &conn.peer, TCP, &p[40..]);
+    p[56..58].copy_from_slice(&sum.to_be_bytes());
+    p
 }
 
 impl Netif for UserNetif {
@@ -309,6 +484,7 @@ const TCP: u8 = 6;
 const FIN: u8 = 0x01;
 const SYN: u8 = 0x02;
 const RST: u8 = 0x04;
+const ACK: u8 = 0x10;
 const UDP: u8 = 17;
 const NS: u8 = 135;
 const NA: u8 = 136;
@@ -905,5 +1081,41 @@ mod tests {
         let body = [0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7];
         // The pseudo-header adds the length (8).
         assert_eq!(checksum(&z, &z, 0, &body), !(0xddf2u16 + 8));
+    }
+
+    #[test]
+    fn a_connection_reads_back_as_written() {
+        let conn = Conn {
+            ours: 51234,
+            peer: MacAddr(THEIRS).link_local(),
+            theirs: 8770,
+        };
+        assert_eq!(conn.to_string(), format!("51234 [{}]:8770", conn.peer));
+        assert_eq!(conn.to_string().parse(), Ok(conn));
+        assert_eq!("51234 fe80::1:8770".parse::<Conn>(), Err(()));
+    }
+
+    #[test]
+    fn a_probe_is_a_bare_ack_on_the_connection() {
+        use tokio_smoltcp::smoltcp::phy::ChecksumCapabilities;
+        use tokio_smoltcp::smoltcp::wire::{IpAddress, Ipv6Packet as Ip, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber};
+        let (ours, peer) = (MacAddr(OURS).link_local(), MacAddr(THEIRS).link_local());
+        let conn = Conn {
+            ours: 51234,
+            peer,
+            theirs: 8770,
+        };
+        let p = probe(ours, conn, 0x1234_5678, 0x9abc_def0);
+        let ip = Ip::new_checked(&p[..]).unwrap();
+        assert_eq!((ip.src_addr(), ip.dst_addr(), ip.next_header()), (ours, peer, TCP.into()));
+        let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+        let (src, dst) = (IpAddress::Ipv6(ours), IpAddress::Ipv6(peer));
+        assert!(tcp.verify_checksum(&src, &dst), "bad checksum");
+        let repr = TcpRepr::parse(&tcp, &src, &dst, &ChecksumCapabilities::default()).unwrap();
+        assert_eq!((repr.src_port, repr.dst_port), (51234, 8770));
+        assert_eq!(repr.control, TcpControl::None);
+        assert_eq!(repr.seq_number, TcpSeqNumber(0x1234_5678));
+        assert_eq!(repr.ack_number, Some(TcpSeqNumber(0x9abc_def0_u32 as i32)));
+        assert!(repr.payload.is_empty());
     }
 }

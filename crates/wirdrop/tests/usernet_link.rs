@@ -16,7 +16,7 @@
 
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use owly_airdrop::driver::net::Net;
@@ -189,4 +189,75 @@ async fn resets_go_out_ahead_of_a_queued_upload() {
     println!("the peer saw the reset after {ended:?}; {} queued segments dropped", resetter.dropped());
     assert!(resetter.dropped() > 100, "only {} segments were queued", resetter.dropped());
     assert!(ended < Duration::from_millis(150), "the reset took {ended:?}");
+}
+
+/// Moves every packet both ways each millisecond, until `stop` is set; gives the ends back.
+async fn plain_link(mut a: UserNetif, mut b: UserNetif, stop: Arc<AtomicBool>) -> (UserNetif, UserNetif) {
+    let mut tick = tokio::time::interval(Duration::from_millis(1));
+    while !stop.load(Relaxed) {
+        tick.tick().await;
+        while let Some(p) = a.try_recv() {
+            b.deliver(p);
+        }
+        while let Some(p) = b.try_recv() {
+            a.deliver(p);
+        }
+    }
+    (a, b)
+}
+
+/// A run that crashes in the middle of an upload sends no reset, and the peer holds the
+/// connection. The next run, at the same address, finds it in the list the last one kept and
+/// probes it; the peer answers with the sequence number it expects, and the stack's reset at
+/// exactly that number closes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_next_run_closes_what_a_crash_left_open() {
+    const A: [u8; 6] = [0x02, 0, 0, 0, 0, 0x3a];
+    let (net_a, addr_a, netif_a) = stack(A);
+    let (net_b, addr_b, netif_b) = stack([0x02, 0, 0, 0, 0, 0x3b]);
+    let stop = Arc::new(AtomicBool::new(false));
+    let first = tokio::spawn(plain_link(netif_a, netif_b, stop.clone()));
+    let to = SocketAddr::V6(SocketAddrV6::new(addr_b, 8773, 0, 0));
+    let mut listener = net_b.tcp_bind(to).await.unwrap();
+    let (a, b) = tokio::join!(net_a.tcp_connect(to), listener.accept());
+    let (mut a, (mut b, _)) = (a.unwrap(), b.unwrap());
+    a.write_all(b"the start of an upload").await.unwrap();
+    let mut buf = [0u8; 64];
+    let n = b.read(&mut buf).await.unwrap();
+    assert_eq!(&buf[..n], b"the start of an upload");
+
+    let path = std::env::temp_dir().join(format!("wirdrop-test-conns-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let keeper = wirdrop::usernet::keep_connections(Arc::downgrade(&net_a), addr_a, path.clone(), vec![]);
+    let open = wirdrop::usernet::connections(&net_a, addr_a);
+    assert_eq!(open.len(), 1);
+    let listed = async {
+        while wirdrop::usernet::read_connections(&path) != open {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), listed)
+        .await
+        .expect("the list never had the connection");
+
+    // The crash: nothing more from this run reaches the peer.
+    keeper.abort();
+    stop.store(true, Relaxed);
+    let (dead, netif_b) = first.await.unwrap();
+    drop((a, net_a, dead));
+
+    let (net_a, again, netif_a) = stack(A);
+    assert_eq!(again, addr_a);
+    let resetter = netif_a.resetter();
+    tokio::spawn(plain_link(netif_a, netif_b, Arc::default()));
+    let held = tokio::time::timeout(Duration::from_millis(300), b.read(&mut buf)).await;
+    assert!(held.is_err(), "the peer didn't hold the connection: {held:?}");
+
+    let leftovers = wirdrop::usernet::read_connections(&path);
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(leftovers, open);
+    assert_eq!(resetter.probe(addr_a, &leftovers), 2);
+    let ended = tokio::time::timeout(Duration::from_secs(2), b.read(&mut buf)).await;
+    assert!(matches!(ended, Ok(Ok(0)) | Ok(Err(_))), "the peer still holds it: {ended:?}");
+    drop(net_a);
 }

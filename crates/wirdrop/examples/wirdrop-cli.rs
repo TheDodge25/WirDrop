@@ -161,6 +161,7 @@ async fn main() -> io::Result<()> {
     #[cfg(not(windows))]
     let mut config = LinkConfig::usb_in_app(&args.name, state.awdl_mac()?, &args.usbfwd);
     config.usbfwd.fd_on_stdin = args.fd_stdin;
+    config.connections_file = Some(state.dir().join("tcp-connections.txt"));
     config.channel = args.channel;
     config.tuning.tx_ampdu = args.tx_ampdu;
     config.tuning.roam = args.roam;
