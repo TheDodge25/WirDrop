@@ -4,14 +4,14 @@
 //! [use_fd]. Registers go by vendor control transfers, frames by bulk transfers.
 //!
 //! Receive keeps several bulk IN URBs in flight (USBDEVFS_SUBMITURB / REAPURB), like the WinUSB
-//! back end's overlapped reads. Only the [Reader] reaps, so the reader must be the only user of
-//! asynchronous URBs: bulk OUT uses the synchronous USBDEVFS_BULK, which doesn't go through the
-//! reap queue.
+//! back end's overlapped reads, and [Usb::bulk_write_queued] keeps up to [OUT_URBS] bulk OUT URBs
+//! in flight, as rtw88_usb does. usbfs has one reap queue per file, so whichever thread reaps a
+//! URB marks it done in its [UrbBox] for its owner ([Usb::reap_all]).
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::time::{Duration, Instant};
 
 pub use crate::usb_common::UsbId;
@@ -29,6 +29,10 @@ pub fn use_fd(fd: RawFd) {
 
 const CTRL_TIMEOUT_MS: u32 = 500;
 const BULK_TIMEOUT_MS: u32 = 1000;
+/// Bulk OUT URBs [Usb::bulk_write_queued] keeps in flight. One blocking transfer at a time took
+/// about 0.6 ms on the phone (5,000 frames a second at 3 per transfer, about 7 MB/s; register
+/// writes took about 0.5 ms each), against a tenth of that on the wire.
+const OUT_URBS: usize = 16;
 
 // linux/usbdevice_fs.h
 #[repr(C)]
@@ -66,6 +70,36 @@ struct Urb {
     usercontext: *mut libc::c_void,
 }
 
+/// A URB and whether it has been reaped. The URB comes first, so the pointer the kernel hands
+/// back from REAPURB is also this box's.
+#[repr(C)]
+struct UrbBox {
+    urb: Urb,
+    done: AtomicBool,
+}
+
+impl UrbBox {
+    fn new() -> Box<UrbBox> {
+        Box::new(UrbBox {
+            urb: Urb {
+                kind: USBDEVFS_URB_TYPE_BULK,
+                endpoint: 0,
+                status: 0,
+                flags: 0,
+                buffer: std::ptr::null_mut(),
+                buffer_length: 0,
+                actual_length: 0,
+                start_frame: 0,
+                number_of_packets: 0,
+                error_count: 0,
+                signr: 0,
+                usercontext: std::ptr::null_mut(),
+            },
+            done: AtomicBool::new(false),
+        })
+    }
+}
+
 #[repr(C)]
 struct DisconnectClaim {
     interface: libc::c_uint,
@@ -87,6 +121,8 @@ const USBDEVFS_CLAIMINTERFACE: u32 = ioc(IOC_R, 15, size_of::<libc::c_uint>());
 const USBDEVFS_RELEASEINTERFACE: u32 = ioc(IOC_R, 16, size_of::<libc::c_uint>());
 const USBDEVFS_DISCONNECT_CLAIM: u32 = ioc(IOC_R, 27, size_of::<DisconnectClaim>());
 const USBDEVFS_URB_TYPE_BULK: u8 = 3;
+/// Ends a bulk OUT transfer that fills whole packets with a zero-length one (URB_ZERO_PACKET).
+const USBDEVFS_URB_ZERO_PACKET: libc::c_uint = 0x40;
 const USBDEVFS_DISCONNECT_CLAIM_EXCEPT_DRIVER: u32 = 0x02;
 
 fn ioctl<T>(fd: RawFd, req: u32, arg: *mut T) -> io::Result<libc::c_int> {
@@ -114,6 +150,11 @@ pub struct Usb {
     aborted: AtomicBool,
     /// The reader's in-flight URBs, for [Usb::abort_in] to discard.
     in_flight: Mutex<Vec<usize>>,
+    /// Bulk OUT URBs in flight ([Usb::bulk_write_queued]), made the first time it's used.
+    out: Mutex<Option<Box<Writer>>>,
+    /// How many of those are in flight: while any are, the reader polls in short steps, since the
+    /// writer may reap the reader's URBs and poll then has nothing left to wake it for.
+    out_busy: AtomicUsize,
     trace: Box<Trace>,
 }
 
@@ -161,6 +202,8 @@ impl Usb {
             ctrl: Mutex::new(()),
             aborted: AtomicBool::new(false),
             in_flight: Mutex::new(Vec::new()),
+            out: Mutex::new(None),
+            out_busy: AtomicUsize::new(0),
             trace: Box::default(),
         };
         usb.parse_descriptors()?;
@@ -340,11 +383,134 @@ impl Usb {
         Ok(())
     }
 
-    /// On WinUSB this keeps several bulk OUT transfers in flight. Here it is a blocking
-    /// [Usb::bulk_write] for now (one round trip per transfer); pipelining is send-speed work for
-    /// later and doesn't change what is sent.
+    /// Submits a bulk OUT transfer without waiting for it to finish, keeping up to [OUT_URBS] in
+    /// flight (rtw88_usb submits its URBs the same way). Transfers on one endpoint finish in the
+    /// order they were submitted. With every URB in flight it waits for the oldest, and returns
+    /// that one's error if it failed.
     pub fn bulk_write_queued(&self, ep: u8, data: Vec<u8>) -> io::Result<()> {
-        self.bulk_write(ep, &data)
+        let mut g = self.out.lock().unwrap();
+        let w = g.get_or_insert_with(|| {
+            Box::new(Writer {
+                slots: (0..OUT_URBS)
+                    .map(|_| OutSlot {
+                        urb: UrbBox::new(),
+                        buf: Vec::new(),
+                        busy: false,
+                    })
+                    .collect(),
+                next: 0,
+            })
+        });
+        let i = w.next;
+        w.next = (i + 1) % w.slots.len();
+        let s = &mut w.slots[i];
+        let before = if s.busy { self.finish_out(s) } else { Ok(()) };
+        s.buf = data;
+        let zero = !s.buf.is_empty() && s.buf.len().is_multiple_of(self.out_packet as usize);
+        s.urb.done.store(false, Relaxed);
+        s.urb.urb = Urb {
+            kind: USBDEVFS_URB_TYPE_BULK,
+            endpoint: ep,
+            status: 0,
+            flags: if zero { USBDEVFS_URB_ZERO_PACKET } else { 0 },
+            buffer: s.buf.as_mut_ptr() as *mut libc::c_void,
+            buffer_length: s.buf.len() as libc::c_int,
+            actual_length: 0,
+            start_frame: 0,
+            number_of_packets: 0,
+            error_count: 0,
+            signr: 0,
+            usercontext: std::ptr::null_mut(),
+        };
+        let ptr: *mut Urb = &mut s.urb.urb;
+        ioctl(self.file.as_raw_fd(), USBDEVFS_SUBMITURB, ptr).map_err(|e| io::Error::other(format!("bulk OUT 0x{ep:02x}: {e}")))?;
+        s.busy = true;
+        self.out_busy.fetch_add(1, Relaxed);
+        before
+    }
+
+    /// Waits until every queued bulk OUT transfer has finished.
+    pub fn flush_out(&self) -> io::Result<()> {
+        let mut g = self.out.lock().unwrap();
+        let Some(w) = g.as_mut() else { return Ok(()) };
+        let mut first = Ok(());
+        for k in 0..w.slots.len() {
+            let i = (w.next + k) % w.slots.len();
+            if w.slots[i].busy {
+                let r = self.finish_out(&mut w.slots[i]);
+                if first.is_ok() {
+                    first = r;
+                }
+            }
+        }
+        first
+    }
+
+    /// Waits for one queued bulk OUT transfer; past [BULK_TIMEOUT_MS] it is discarded.
+    fn finish_out(&self, s: &mut OutSlot) -> io::Result<()> {
+        let end = Instant::now() + Duration::from_millis(BULK_TIMEOUT_MS as u64);
+        let mut discarded = false;
+        while !s.urb.done.load(Acquire) {
+            if self.reap_all()? {
+                continue;
+            }
+            if !discarded && Instant::now() >= end {
+                // SAFETY: our URB, still in flight; it comes back through the reap queue.
+                let _ = unsafe { libc::ioctl(self.file.as_raw_fd(), USBDEVFS_DISCARDURB as _, &raw mut s.urb.urb) };
+                discarded = true;
+            }
+            self.wait_reapable(1);
+        }
+        s.busy = false;
+        self.out_busy.fetch_sub(1, Relaxed);
+        let u = &s.urb.urb;
+        let ep = u.endpoint;
+        if discarded {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, format!("bulk OUT 0x{ep:02x}: timed out")));
+        }
+        if u.status != 0 {
+            let e = io::Error::from_raw_os_error(-u.status);
+            return Err(io::Error::other(format!("bulk OUT 0x{ep:02x}: {e}")));
+        }
+        if u.actual_length as usize != s.buf.len() {
+            return Err(io::Error::other(format!(
+                "bulk OUT 0x{ep:02x}: {} of {} bytes",
+                u.actual_length,
+                s.buf.len()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Reaps every finished URB, the reader's and the writer's, without waiting, and marks each
+    /// done for its owner; returns whether any was reaped.
+    fn reap_all(&self) -> io::Result<bool> {
+        let mut any = false;
+        loop {
+            let mut got: *mut Urb = std::ptr::null_mut();
+            match ioctl(self.file.as_raw_fd(), USBDEVFS_REAPURBNDELAY, &mut got) {
+                Ok(_) => {
+                    // SAFETY: the kernel hands back one of our URBs, each the first field of a
+                    // boxed UrbBox that stays put until its owner sees it done.
+                    unsafe { (*(got as *const UrbBox)).done.store(true, Release) };
+                    self.in_flight.lock().unwrap().retain(|&u| u != got as usize);
+                    any = true;
+                }
+                Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => return Ok(any),
+                Err(e) => return Err(io::Error::other(format!("USB reap: {e}"))),
+            }
+        }
+    }
+
+    /// Waits up to `ms` for a URB to be reapable (usbfs reports that as writable).
+    fn wait_reapable(&self, ms: libc::c_int) {
+        let mut p = libc::pollfd {
+            fd: self.file.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: one pollfd, alive for the call.
+        unsafe { libc::poll(&mut p, 1, ms) };
     }
 
     /// Stops a waiting read (so the reading thread can end).
@@ -364,23 +530,9 @@ impl Usb {
             usb: self,
             slots: (0..count)
                 .map(|_| Slot {
-                    urb: Box::new(Urb {
-                        kind: USBDEVFS_URB_TYPE_BULK,
-                        endpoint: self.bulk_in,
-                        status: 0,
-                        flags: 0,
-                        buffer: std::ptr::null_mut(),
-                        buffer_length: 0,
-                        actual_length: 0,
-                        start_frame: 0,
-                        number_of_packets: 0,
-                        error_count: 0,
-                        signr: 0,
-                        usercontext: std::ptr::null_mut(),
-                    }),
+                    urb: UrbBox::new(),
                     buf: vec![0u8; size],
                     busy: false,
-                    done: false,
                 })
                 .collect(),
             next: 0,
@@ -394,6 +546,8 @@ impl Usb {
 
 impl Drop for Usb {
     fn drop(&mut self) {
+        // Buffers can be freed only once the kernel has handed every URB back.
+        let _ = self.flush_out();
         let mut n: libc::c_uint = 0;
         let _ = ioctl(self.file.as_raw_fd(), USBDEVFS_RELEASEINTERFACE, &mut n);
     }
@@ -414,11 +568,26 @@ fn find(id: UsbId) -> Option<String> {
 
 struct Slot {
     /// Boxed so the kernel's pointer to it stays valid while the URB is in flight.
-    urb: Box<Urb>,
+    urb: Box<UrbBox>,
     buf: Vec<u8>,
     busy: bool,
-    done: bool,
 }
+
+/// A bulk OUT transfer of [Usb::bulk_write_queued].
+struct OutSlot {
+    urb: Box<UrbBox>,
+    buf: Vec<u8>,
+    busy: bool,
+}
+
+struct Writer {
+    slots: Vec<OutSlot>,
+    next: usize,
+}
+
+// SAFETY: the raw pointers in a Writer's URBs point at its own buffers, which it owns; the Writer
+// is used only under Usb::out's lock.
+unsafe impl Send for Writer {}
 
 /// Bulk IN reads that finish in the order they were submitted.
 pub struct Reader<'a> {
@@ -433,8 +602,8 @@ impl Reader<'_> {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "bulk IN: aborted"));
         }
         let s = &mut self.slots[i];
-        let ptr: *mut Urb = &mut *s.urb;
-        *s.urb = Urb {
+        s.urb.done.store(false, Relaxed);
+        s.urb.urb = Urb {
             kind: USBDEVFS_URB_TYPE_BULK,
             endpoint: self.usb.bulk_in,
             status: 0,
@@ -448,33 +617,24 @@ impl Reader<'_> {
             signr: 0,
             usercontext: i as *mut libc::c_void,
         };
-        ioctl(self.usb.file.as_raw_fd(), USBDEVFS_SUBMITURB, ptr).map_err(|e| io::Error::other(format!("bulk IN: {e}")))?;
-        s.busy = true;
-        s.done = false;
+        let ptr: *mut Urb = &mut s.urb.urb;
+        // Listed before it can be reaped, so a reap by another thread finds it to take off.
         self.usb.in_flight.lock().unwrap().push(ptr as usize);
+        if let Err(e) = ioctl(self.usb.file.as_raw_fd(), USBDEVFS_SUBMITURB, ptr) {
+            self.usb.in_flight.lock().unwrap().retain(|&u| u != ptr as usize);
+            return Err(io::Error::other(format!("bulk IN: {e}")));
+        }
+        s.busy = true;
         Ok(())
     }
 
-    /// Reaps every finished URB without waiting; returns whether any was reaped.
-    fn reap(&mut self) -> io::Result<bool> {
-        let mut any = false;
-        loop {
-            let mut got: *mut Urb = std::ptr::null_mut();
-            match ioctl(self.usb.file.as_raw_fd(), USBDEVFS_REAPURBNDELAY, &mut got) {
-                Ok(_) => {
-                    // SAFETY: the kernel hands back one of our boxed URBs, now finished.
-                    let i = unsafe { (*got).usercontext } as usize;
-                    if let Some(s) = self.slots.get_mut(i) {
-                        s.busy = false;
-                        s.done = true;
-                    }
-                    self.usb.in_flight.lock().unwrap().retain(|&u| u != got as usize);
-                    any = true;
-                }
-                Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => return Ok(any),
-                Err(e) => return Err(io::Error::other(format!("bulk IN reap: {e}"))),
-            }
+    /// Whether slot `i`'s transfer has finished (reaped by us or by the writer).
+    fn done(&mut self, i: usize) -> bool {
+        let s = &mut self.slots[i];
+        if s.busy && s.urb.done.load(Acquire) {
+            s.busy = false;
         }
+        !s.busy
     }
 
     /// Waits for the next transfer, hands its bytes to `f`, and submits it again.
@@ -492,31 +652,20 @@ impl Reader<'_> {
     fn ready(&mut self, timeout: Duration) -> io::Result<bool> {
         let i = self.next;
         let end = Instant::now() + timeout;
-        while !self.slots[i].done {
+        while !self.done(i) {
             if self.usb.aborted.load(Relaxed) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "bulk IN: aborted"));
             }
-            if self.reap()? {
+            if self.usb.reap_all()? {
                 continue;
             }
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Ok(false);
             }
-            // usbfs reports reapable URBs as writable. Short polls so abort_in is noticed.
-            let mut p = libc::pollfd {
-                fd: self.usb.file.as_raw_fd(),
-                events: libc::POLLOUT,
-                revents: 0,
-            };
-            let ms = left.as_millis().clamp(1, 100) as libc::c_int;
-            // SAFETY: one pollfd, alive for the call.
-            if unsafe { libc::poll(&mut p, 1, ms) } < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() != io::ErrorKind::Interrupted {
-                    return Err(e);
-                }
-            }
+            // Short polls so abort_in is noticed, and shorter while the writer reaps too.
+            let cap = if self.usb.out_busy.load(Relaxed) > 0 { 1 } else { 100 };
+            self.usb.wait_reapable(left.as_millis().clamp(1, cap) as libc::c_int);
         }
         Ok(true)
     }
@@ -525,11 +674,11 @@ impl Reader<'_> {
     fn deliver<R>(&mut self, f: impl FnOnce(&[u8]) -> R) -> io::Result<R> {
         let i = self.next;
         let s = &self.slots[i];
-        if s.urb.status != 0 {
-            let e = io::Error::from_raw_os_error(-s.urb.status);
+        if s.urb.urb.status != 0 {
+            let e = io::Error::from_raw_os_error(-s.urb.urb.status);
             return Err(io::Error::other(format!("bulk IN: {e}")));
         }
-        let r = f(&s.buf[..s.urb.actual_length.max(0) as usize]);
+        let r = f(&s.buf[..s.urb.urb.actual_length.max(0) as usize]);
         self.submit(i)?;
         self.next = (i + 1) % self.slots.len();
         Ok(r)
@@ -540,15 +689,15 @@ impl Drop for Reader<'_> {
     fn drop(&mut self) {
         let fd = self.usb.file.as_raw_fd();
         for s in &mut self.slots {
-            if s.busy {
+            if s.busy && !s.urb.done.load(Acquire) {
                 // SAFETY: our URB, still in flight.
-                let _ = unsafe { libc::ioctl(fd, USBDEVFS_DISCARDURB as _, &mut *s.urb as *mut Urb) };
+                let _ = unsafe { libc::ioctl(fd, USBDEVFS_DISCARDURB as _, &raw mut s.urb.urb) };
             }
         }
         // Buffers can be freed only once the kernel has handed every URB back.
         let end = Instant::now() + Duration::from_secs(1);
-        while self.slots.iter().any(|s| s.busy) && Instant::now() < end {
-            if !matches!(self.reap(), Ok(true)) {
+        while (0..self.slots.len()).any(|i| !self.done(i)) && Instant::now() < end {
+            if !matches!(self.usb.reap_all(), Ok(true)) {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
