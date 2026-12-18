@@ -2806,6 +2806,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-smoltcp",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "windows",

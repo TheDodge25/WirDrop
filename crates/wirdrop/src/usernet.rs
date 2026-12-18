@@ -3,7 +3,8 @@
 //! AirDrop's sockets are made on it through owly-airdrop's `Net::User`.
 //!
 //! The node runs on its own thread and the stack on the app's tokio runtime; packets cross
-//! between them on two channels. A full channel drops, as a full queue on an interface would.
+//! between them on two channels. Towards the stack a full channel drops, as a full queue on an
+//! interface would. Towards the air the stack waits for room: see [TO_AIR].
 //!
 //! smoltcp answers no Neighbor Solicitation on an IP (not Ethernet) interface, so this end does:
 //! an Apple peer that probes our address (RFC 4861 NUD) and hears nothing drops its neighbour
@@ -26,9 +27,17 @@ use tokio_smoltcp::smoltcp::iface::Config as IfaceConfig;
 use tokio_smoltcp::smoltcp::phy::{DeviceCapabilities, Medium};
 use tokio_smoltcp::smoltcp::wire::{HardwareAddress, IpCidr};
 use tokio_smoltcp::{BufferSize, NetConfig};
+use tokio_util::sync::PollSender;
 
-/// Packets queued each way between the node and the stack.
+/// Packets queued from the node to the stack.
 const QUEUE: usize = 4096;
+
+/// Packets queued from the stack to the node, which holds up to owly's UNICAST_QUEUE (128) more
+/// until the peer is on our channel. Few, and the stack waits while they're full: what TCP has
+/// sent then waits in its own buffer, where a resend of a lost segment goes out next, not behind
+/// megabytes in a queue ahead of the radio. With 4096 here and a 4 MB send buffer, resends waited
+/// half a second, timeouts fired while the originals were still queued, and a full queue dropped.
+const TO_AIR: usize = 64;
 
 /// Starts a stack with our link-local address (the AWDL MAC's modified EUI-64) and returns it as
 /// owly-airdrop's Net, that address, and the node's end. Call it within a tokio runtime, which
@@ -36,13 +45,13 @@ const QUEUE: usize = 4096;
 pub fn start(mac: [u8; 6], mtu: u32) -> (Net, Ipv6Addr, UserNetif) {
     let addr = MacAddr(mac).link_local();
     let (to_stack, stack_rx) = mpsc::channel(QUEUE);
-    let (stack_tx, from_stack) = mpsc::channel(QUEUE);
+    let (stack_tx, from_stack) = mpsc::channel(TO_AIR);
     let mut caps = DeviceCapabilities::default();
     caps.medium = Medium::Ip;
     caps.max_transmission_unit = mtu as usize;
     let device = StackEnd {
         rx: stack_rx,
-        tx: stack_tx,
+        tx: PollSender::new(stack_tx),
         caps,
     };
     let mut cfg = NetConfig::new(IfaceConfig::new(HardwareAddress::Ip), IpCidr::new(addr.into(), 64), vec![]);
@@ -142,7 +151,7 @@ impl Netif for UserNetif {
 /// The stack's end, as tokio-smoltcp's device.
 struct StackEnd {
     rx: mpsc::Receiver<Vec<u8>>,
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: PollSender<Vec<u8>>,
     caps: DeviceCapabilities,
 }
 
@@ -157,13 +166,14 @@ impl Stream for StackEnd {
 impl Sink<Vec<u8>> for StackEnd {
     type Error = io::Error;
 
-    fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    /// Waits for room towards the node ([TO_AIR]). Once the node has stopped, what follows is
+    /// dropped.
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.tx.poll_reserve(cx).map(|_| Ok(()))
     }
 
-    fn start_send(self: Pin<&mut Self>, p: Vec<u8>) -> io::Result<()> {
-        // The node behind: drop, as a full interface queue would; TCP resends.
-        let _ = self.tx.try_send(p);
+    fn start_send(mut self: Pin<&mut Self>, p: Vec<u8>) -> io::Result<()> {
+        let _ = self.tx.send_item(p);
         Ok(())
     }
 
@@ -321,7 +331,11 @@ impl Trace {
                     .collect();
                 tracing::debug!(
                     "tcp {way} [{peer}]:{theirs} :{ours} {flags} seq {seq} ack {ack} len {len} win {win}{sack}{}",
-                    if resend { format!(" RESENT (#{} on this connection)", flow.resent) } else { String::new() }
+                    if resend {
+                        format!(" RESENT (#{} on this connection)", flow.resent)
+                    } else {
+                        String::new()
+                    }
                 );
                 if fl & 0x04 != 0 {
                     // Reset: a later connection on the same ports starts afresh.
@@ -348,7 +362,12 @@ impl Trace {
                 } else {
                     String::new()
                 };
-                tracing::debug!("icmpv6 {way} [{peer}] type {} code {} ({kind}){target}, {} bytes", body[0], body[1], body.len());
+                tracing::debug!(
+                    "icmpv6 {way} [{peer}] type {} code {} ({kind}){target}, {} bytes",
+                    body[0],
+                    body[1],
+                    body.len()
+                );
             }
             UDP if body.len() >= 8 => {
                 let (sp, dp) = (u16::from_be_bytes([body[0], body[1]]), u16::from_be_bytes([body[2], body[3]]));
@@ -466,7 +485,10 @@ mod tests {
     fn the_trace_counts_our_resends_and_nothing_else() {
         // The log is only built at debug level.
         let _guard = tracing::subscriber::set_default(
-            tracing_subscriber::fmt().with_max_level(tracing::Level::DEBUG).with_test_writer().finish(),
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_test_writer()
+                .finish(),
         );
         let ours = MacAddr(OURS).link_local();
         let theirs = MacAddr(THEIRS).link_local();
@@ -505,6 +527,36 @@ mod tests {
             }
             other => panic!("not an advert: {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_stack_waits_for_room_towards_the_air_and_drops_nothing() {
+        use futures::task::noop_waker;
+        let (tx, mut from_stack) = mpsc::channel(2);
+        let (_to_stack, rx) = mpsc::channel(2);
+        let mut end = StackEnd {
+            rx,
+            tx: PollSender::new(tx),
+            caps: DeviceCapabilities::default(),
+        };
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut end = Pin::new(&mut end);
+        for i in 0..2u8 {
+            assert!(matches!(end.as_mut().poll_ready(&mut cx), Poll::Ready(Ok(()))));
+            end.as_mut().start_send(vec![i]).unwrap();
+        }
+        // Full: the stack waits (and smoltcp keeps the segment in its own buffer).
+        assert!(end.as_mut().poll_ready(&mut cx).is_pending());
+        assert_eq!(from_stack.try_recv().unwrap(), vec![0]);
+        assert!(matches!(end.as_mut().poll_ready(&mut cx), Poll::Ready(Ok(()))));
+        end.as_mut().start_send(vec![2]).unwrap();
+        assert_eq!(from_stack.try_recv().unwrap(), vec![1]);
+        assert_eq!(from_stack.try_recv().unwrap(), vec![2]);
+        // The node gone: what follows is dropped, without an error that would stop the stack.
+        drop(from_stack);
+        assert!(matches!(end.as_mut().poll_ready(&mut cx), Poll::Ready(Ok(()))));
+        end.as_mut().start_send(vec![3]).unwrap();
     }
 
     #[test]
