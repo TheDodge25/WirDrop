@@ -25,7 +25,7 @@ done
 
 "$BUILD_TOOLS/aapt2" compile --dir "$here/res" -o "$out/res.zip"
 "$BUILD_TOOLS/aapt2" link -o "$out/base.apk" -I "$ANDROID_JAR" --manifest "$here/AndroidManifest.xml" \
-    --min-sdk-version 33 --target-sdk-version 37 --version-code 23 --version-name 0.8.0 \
+    --min-sdk-version 33 --target-sdk-version 37 --version-code 24 --version-name 0.8.1 \
     --java "$out/gen" "$out/res.zip"
 javac --release 17 -nowarn -classpath "$ANDROID_JAR" -d "$out/classes" \
     $(find "$here/src" "$out/gen" -name '*.java')

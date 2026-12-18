@@ -518,9 +518,10 @@ impl Radio {
             // Recorded on whichever primary channel took it there, and the one we left may have
             // moved since ([Radio::set_primary]): neither is in the plan.
             c.set_primary(to)?;
-            if let Some(p) = self.cfg.tx_power {
-                c.set_tx_power(p)?;
-            }
+            // No set_tx_power: the power registers (TXAGC, 0x1d00 and 0x1d80) aren't among
+            // set_channel's writes, so they keep the index set at the first switch, and rewriting
+            // them is 42 USB writes. With them, hops in the app took 8.7 to 13.6 ms at first and
+            // 18.8 ms on average under load (phone24 log), against 5.1 ms for hopbench's lean hop.
             if let Some(igi) = self.cfg.igi {
                 c.set_igi(igi)?;
             }

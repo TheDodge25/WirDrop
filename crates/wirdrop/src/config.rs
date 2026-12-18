@@ -64,10 +64,13 @@ pub struct Tuning {
     pub follow_far: bool,
 }
 
-/// How long a hop to the other 80 MHz takes at most, from the slot's start: hopbench's lean hops
-/// at 80 MHz between 44 and 149 took 5.1 ms (p50) to 11.2 ms (p95) on the phone, and the move
-/// waits behind the frames already on their way to usbfwd (UdpAir's limit), a few ms.
-pub const FAR_HOP_US: u64 = 16_000;
+/// How long unicast waits into a slot the radio hopped to from the other 80 MHz: AWDL's 3 TU
+/// guard at a slot's edge, for the peer's own channel change. The hop itself needs no wait:
+/// usbfwd hops in its send loop before it takes any frame sent after the move, so frames sent
+/// meanwhile wait in its socket (up to UdpAir's limit) and go out once it lands. With 16 ms, on
+/// top of hops that took 18.8 ms on average, 0.8.0 sent 28 to 29 thousand frames every 10 s
+/// against 37 to 51 thousand on 0.7.8 (phone24 and phone23 logs).
+pub const FAR_HOP_US: u64 = 3 * 1024;
 
 impl Tuning {
     /// usbfwd로 구동하는 Realtek USB 어댑터 (TP-Link Archer T3U Nano, ipTIME BE6500UA).
