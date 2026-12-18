@@ -1538,7 +1538,11 @@ fn run() -> io::Result<()> {
         // 프레임이 8번 재전송을 금방 다 쓰고 버려져 TCP가 속도를 반으로 줄였습니다 (1.26 GB를
         // iPhone에 보내며 빠른 재전송 70여 번, 23.2 MB/s). 32번이면 백오프가 길어져 상대가 돌아올
         // 때까지 버티고 (빠른 재전송 1번), 같은 설정에서 35.8 MB/s.
-        retry_limit: env_num("USBFWD_RETRY_LIMIT").unwrap_or(if rtw89 { 32 } else { 8 }),
+        // RTL8822BU too: sending a 270 MB video from the phone to an iPad with 8, every TCP loss
+        // came as 25 segments (one A-MPDU, by our guess the chip's time limit of 0x70 at VHT 1/2)
+        // or two to four times that, clustered in the slots where the iPad was on a channel we
+        // can't follow (6, 149): 11,000 to 38,000 segments resent (phone22, phone23 logs).
+        retry_limit: env_num("USBFWD_RETRY_LIMIT").unwrap_or(32),
         igi: env_num("USBFWD_IGI"),
         ampdu_max,
         ampdu_density,
