@@ -4,6 +4,12 @@
 //!
 //! The node runs on its own thread and the stack on the app's tokio runtime; packets cross
 //! between them on two channels. A full channel drops, as a full queue on an interface would.
+//!
+//! smoltcp answers no Neighbor Solicitation on an IP (not Ethernet) interface, so this end does:
+//! an Apple peer that probes our address (RFC 4861 NUD) and hears nothing drops its neighbour
+//! entry for us. With `wirdrop::usernet=debug` it also logs the packets of each connection's
+//! start and end, and every TCP resend we make.
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::Ipv6Addr;
 use std::pin::Pin;
@@ -60,6 +66,10 @@ pub fn start(mac: [u8; 6], mtu: u32) -> (Net, Ipv6Addr, UserNetif) {
             from_stack,
             to_stack,
             dropped: 0,
+            addr,
+            mac,
+            pending: VecDeque::new(),
+            trace: Trace::default(),
         },
     )
 }
@@ -69,14 +79,32 @@ pub struct UserNetif {
     from_stack: mpsc::Receiver<Vec<u8>>,
     to_stack: mpsc::Sender<Vec<u8>>,
     dropped: u64,
+    addr: Ipv6Addr,
+    mac: [u8; 6],
+    /// Our own answers (Neighbor Advertisements), sent before the stack's next packet.
+    pending: VecDeque<Vec<u8>>,
+    trace: Trace,
+}
+
+impl UserNetif {
+    fn outgoing(&mut self, data: Vec<u8>) -> Option<Ipv6Packet> {
+        self.trace.packet(Dir::Out, &data);
+        Ipv6Packet::from_ip(data)
+    }
 }
 
 impl Netif for UserNetif {
     async fn recv(&mut self) -> io::Result<Ipv6Packet> {
         loop {
+            if let Some(data) = self.pending.pop_front() {
+                if let Some(p) = self.outgoing(data) {
+                    return Ok(p);
+                }
+                continue;
+            }
             // Nothing awaits after the packet arrives, so dropping this future loses none.
             let data = self.from_stack.recv().await.ok_or_else(|| io::Error::other("the in-app stack stopped"))?;
-            if let Some(p) = Ipv6Packet::from_ip(data) {
+            if let Some(p) = self.outgoing(data) {
                 return Ok(p);
             }
         }
@@ -84,14 +112,22 @@ impl Netif for UserNetif {
 
     fn try_recv(&mut self) -> Option<Ipv6Packet> {
         loop {
-            let data = self.from_stack.try_recv().ok()?;
-            if let Some(p) = Ipv6Packet::from_ip(data) {
+            let data = match self.pending.pop_front() {
+                Some(d) => d,
+                None => self.from_stack.try_recv().ok()?,
+            };
+            if let Some(p) = self.outgoing(data) {
                 return Some(p);
             }
         }
     }
 
     fn deliver(&mut self, packet: Ipv6Packet) {
+        self.trace.packet(Dir::In, &packet.data);
+        if let Some(na) = neighbor_advert(&packet.data, self.addr, self.mac) {
+            self.pending.push_back(na);
+            return;
+        }
         if self.to_stack.try_send(packet.data).is_err() {
             self.dropped += 1;
             if self.dropped.is_power_of_two() {
@@ -141,5 +177,301 @@ impl Sink<Vec<u8>> for StackEnd {
 impl AsyncDevice for StackEnd {
     fn capabilities(&self) -> &DeviceCapabilities {
         &self.caps
+    }
+}
+
+const ICMPV6: u8 = 58;
+const TCP: u8 = 6;
+const UDP: u8 = 17;
+const NS: u8 = 135;
+const NA: u8 = 136;
+
+/// Our answer to a Neighbor Solicitation for `addr` (RFC 4861 7.2.4), if `ip` is one: solicited
+/// and override, with our link-layer address. To all nodes if it came from the unspecified
+/// address (duplicate address detection), not solicited then.
+fn neighbor_advert(ip: &[u8], addr: Ipv6Addr, mac: [u8; 6]) -> Option<Vec<u8>> {
+    if ip.len() < 40 + 24 || ip[0] >> 4 != 6 || ip[6] != ICMPV6 || ip[7] != 255 {
+        return None;
+    }
+    let icmp = &ip[40..];
+    if icmp[0] != NS || icmp[1] != 0 || icmp[8..24] != addr.octets() {
+        return None;
+    }
+    let from = Ipv6Addr::from(<[u8; 16]>::try_from(&ip[8..24]).ok()?);
+    let (dst, flags) = if from.is_unspecified() {
+        (Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1), 0x20)
+    } else {
+        (from, 0x60)
+    };
+    let mut na = vec![0u8; 40 + 32];
+    na[0] = 0x60;
+    na[4..6].copy_from_slice(&32u16.to_be_bytes());
+    na[6] = ICMPV6;
+    na[7] = 255;
+    na[8..24].copy_from_slice(&addr.octets());
+    na[24..40].copy_from_slice(&dst.octets());
+    let m = &mut na[40..];
+    m[0] = NA;
+    m[4] = flags;
+    m[8..24].copy_from_slice(&addr.octets());
+    m[24] = 2; // Target Link-Layer Address
+    m[25] = 1;
+    m[26..32].copy_from_slice(&mac);
+    let sum = checksum(&addr, &dst, ICMPV6, &na[40..]);
+    na[42..44].copy_from_slice(&sum.to_be_bytes());
+    Some(na)
+}
+
+/// The upper-layer checksum over the IPv6 pseudo-header (RFC 8200 8.1).
+fn checksum(src: &Ipv6Addr, dst: &Ipv6Addr, next: u8, body: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    let mut add = |b: &[u8]| {
+        for c in b.chunks(2) {
+            sum += u32::from(c[0]) << 8 | u32::from(*c.get(1).unwrap_or(&0));
+        }
+    };
+    add(&src.octets());
+    add(&dst.octets());
+    add(&(body.len() as u32).to_be_bytes());
+    add(&[0, 0, 0, next]);
+    add(body);
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Dir {
+    In,
+    Out,
+}
+
+/// Packets logged for each connection and direction before only SYN, FIN, RST and our resends are.
+const TRACE_FIRST: u32 = 40;
+
+/// The packet log: each TCP connection's first packets, its SYN, FIN and RST, every segment we
+/// send again, and everything else but TCP.
+#[derive(Default)]
+struct Trace {
+    flows: HashMap<(u16, u16), Flow>,
+}
+
+#[derive(Default)]
+struct Flow {
+    logged: [u32; 2],
+    /// The end of the furthest data we sent, and whether there is one yet.
+    sent_end: Option<u32>,
+    resent: u32,
+}
+
+impl Trace {
+    fn packet(&mut self, dir: Dir, ip: &[u8]) {
+        if !tracing::enabled!(tracing::Level::DEBUG) || ip.len() < 40 || ip[0] >> 4 != 6 {
+            return;
+        }
+        let way = if dir == Dir::In { "<-" } else { "->" };
+        let next = ip[6];
+        let body = &ip[40..];
+        let peer = Ipv6Addr::from(<[u8; 16]>::try_from(&ip[if dir == Dir::In { 8..24 } else { 24..40 }]).unwrap());
+        match next {
+            TCP if body.len() >= 20 => {
+                let (sp, dp) = (u16::from_be_bytes([body[0], body[1]]), u16::from_be_bytes([body[2], body[3]]));
+                let seq = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+                let ack = u32::from_be_bytes([body[8], body[9], body[10], body[11]]);
+                let off = usize::from(body[12] >> 4) * 4;
+                let fl = body[13];
+                let win = u16::from_be_bytes([body[14], body[15]]);
+                let len = body.len().saturating_sub(off) as u32;
+                let (ours, theirs) = if dir == Dir::In { (dp, sp) } else { (sp, dp) };
+                let key = (ours, theirs);
+                let flow = self.flows.entry(key).or_default();
+                let special = fl & 0x07 != 0; // FIN, SYN, RST
+                let mut resend = false;
+                if dir == Dir::Out && (len > 0 || fl & 0x03 != 0) {
+                    let end = seq.wrapping_add(len).wrapping_add(u32::from(fl & 0x03 != 0));
+                    match flow.sent_end {
+                        Some(e) if (end.wrapping_sub(e) as i32) <= 0 => {
+                            resend = true;
+                            flow.resent += 1;
+                        }
+                        _ => flow.sent_end = Some(end),
+                    }
+                }
+                let i = dir as usize;
+                if !(special || resend || flow.logged[i] < TRACE_FIRST) {
+                    return;
+                }
+                flow.logged[i] += 1;
+                let flags: String = [(0x02, 'S'), (0x10, '.'), (0x08, 'P'), (0x01, 'F'), (0x04, 'R')]
+                    .iter()
+                    .filter(|(b, _)| fl & b != 0)
+                    .map(|(_, c)| *c)
+                    .collect();
+                tracing::debug!(
+                    "tcp {way} [{peer}]:{theirs} :{ours} {flags} seq {seq} ack {ack} len {len} win {win}{}",
+                    if resend { format!(" RESENT (#{} on this connection)", flow.resent) } else { String::new() }
+                );
+                if fl & 0x04 != 0 {
+                    // Reset: a later connection on the same ports starts afresh.
+                    self.flows.remove(&key);
+                }
+            }
+            ICMPV6 if body.len() >= 4 => {
+                let kind = match body[0] {
+                    1 => "destination unreachable",
+                    2 => "packet too big",
+                    3 => "time exceeded",
+                    4 => "parameter problem",
+                    128 => "echo request",
+                    129 => "echo reply",
+                    133 => "router solicitation",
+                    134 => "router advertisement",
+                    NS => "neighbor solicitation",
+                    NA => "neighbor advertisement",
+                    143 => "MLDv2 report",
+                    _ => "other",
+                };
+                let target = if matches!(body[0], NS | NA) && body.len() >= 24 {
+                    format!(" for {}", Ipv6Addr::from(<[u8; 16]>::try_from(&body[8..24]).unwrap()))
+                } else {
+                    String::new()
+                };
+                tracing::debug!("icmpv6 {way} [{peer}] type {} code {} ({kind}){target}, {} bytes", body[0], body[1], body.len());
+            }
+            UDP if body.len() >= 8 => {
+                let (sp, dp) = (u16::from_be_bytes([body[0], body[1]]), u16::from_be_bytes([body[2], body[3]]));
+                tracing::debug!("udp {way} [{peer}] {sp} > {dp}, {} bytes", body.len() - 8);
+            }
+            _ => tracing::debug!("ipv6 {way} [{peer}] next header {next}, {} bytes", body.len()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OURS: [u8; 6] = [0xe2, 0x09, 0x19, 0xab, 0xa9, 0xd8];
+    const THEIRS: [u8; 6] = [0x66, 0x7b, 0xa7, 0x3a, 0xc1, 0xfb];
+
+    fn ns(from: Ipv6Addr, to: Ipv6Addr, target: Ipv6Addr) -> Vec<u8> {
+        let mut p = vec![0u8; 40 + 32];
+        p[0] = 0x60;
+        p[4..6].copy_from_slice(&32u16.to_be_bytes());
+        p[6] = ICMPV6;
+        p[7] = 255;
+        p[8..24].copy_from_slice(&from.octets());
+        p[24..40].copy_from_slice(&to.octets());
+        p[40] = NS;
+        p[48..64].copy_from_slice(&target.octets());
+        p[64] = 1; // Source Link-Layer Address
+        p[65] = 1;
+        p[66..72].copy_from_slice(&THEIRS);
+        let sum = checksum(&from, &to, ICMPV6, &p[40..]);
+        p[42..44].copy_from_slice(&sum.to_be_bytes());
+        p
+    }
+
+    #[test]
+    fn answers_a_neighbor_solicitation_for_our_address_only() {
+        let ours = MacAddr(OURS).link_local();
+        let theirs = MacAddr(THEIRS).link_local();
+        let o = ours.octets();
+        let solicited_node = Ipv6Addr::from([0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, o[13], o[14], o[15]]);
+
+        let na = neighbor_advert(&ns(theirs, solicited_node, ours), ours, OURS).expect("an answer");
+        assert_eq!(na.len(), 72);
+        assert_eq!((na[6], na[7]), (ICMPV6, 255));
+        assert_eq!(&na[8..24], &ours.octets());
+        assert_eq!(&na[24..40], &theirs.octets());
+        assert_eq!((na[40], na[41], na[44]), (NA, 0, 0x60));
+        assert_eq!(&na[48..64], &ours.octets());
+        assert_eq!(&na[64..72], &[2, 1, 0xe2, 0x09, 0x19, 0xab, 0xa9, 0xd8]);
+        // A correct checksum sums, with itself, to zero.
+        assert_eq!(checksum(&ours, &theirs, ICMPV6, &na[40..]), 0);
+        // It goes back to the asker's MAC.
+        assert_eq!(Ipv6Packet::from_ip(na).unwrap().dst, MacAddr(THEIRS));
+
+        // A unicast probe (NUD) is answered the same way.
+        assert!(neighbor_advert(&ns(theirs, ours, ours), ours, OURS).is_some());
+        // Someone else's address, or a hop limit that isn't 255: not ours to answer.
+        assert!(neighbor_advert(&ns(theirs, solicited_node, theirs), ours, OURS).is_none());
+        let mut routed = ns(theirs, ours, ours);
+        routed[7] = 64;
+        assert!(neighbor_advert(&routed, ours, OURS).is_none());
+        // Duplicate address detection: to all nodes, not marked solicited.
+        let dad = neighbor_advert(&ns(Ipv6Addr::UNSPECIFIED, solicited_node, ours), ours, OURS).unwrap();
+        assert_eq!(&dad[24..40], &Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1).octets());
+        assert_eq!(dad[44], 0x20);
+    }
+
+    fn tcp(from: Ipv6Addr, to: Ipv6Addr, ports: (u16, u16), seq: u32, flags: u8, len: usize) -> Vec<u8> {
+        let mut p = vec![0u8; 40 + 20 + len];
+        p[0] = 0x60;
+        p[6] = TCP;
+        p[8..24].copy_from_slice(&from.octets());
+        p[24..40].copy_from_slice(&to.octets());
+        p[40..42].copy_from_slice(&ports.0.to_be_bytes());
+        p[42..44].copy_from_slice(&ports.1.to_be_bytes());
+        p[44..48].copy_from_slice(&seq.to_be_bytes());
+        p[52] = 5 << 4;
+        p[53] = flags;
+        p
+    }
+
+    #[test]
+    fn the_trace_counts_our_resends_and_nothing_else() {
+        // The log is only built at debug level.
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt().with_max_level(tracing::Level::DEBUG).with_test_writer().finish(),
+        );
+        let ours = MacAddr(OURS).link_local();
+        let theirs = MacAddr(THEIRS).link_local();
+        let mut t = Trace::default();
+        let out = |seq, flags, len| tcp(ours, theirs, (8771, 55781), seq, flags, len);
+        t.packet(Dir::Out, &out(u32::MAX - 1, 0x12, 0)); // SYN-ACK: its sequence number wraps.
+        t.packet(Dir::Out, &out(0, 0x18, 300));
+        t.packet(Dir::Out, &out(300, 0x10, 0)); // A bare ACK resends nothing.
+        t.packet(Dir::Out, &out(300, 0x18, 100));
+        assert_eq!(t.flows[&(8771, 55781)].resent, 0);
+        t.packet(Dir::Out, &out(300, 0x18, 100));
+        t.packet(Dir::Out, &out(0, 0x18, 400));
+        assert_eq!(t.flows[&(8771, 55781)].resent, 2);
+        t.packet(Dir::Out, &out(400, 0x18, 10));
+        assert_eq!(t.flows[&(8771, 55781)].resent, 2);
+        // Their reset forgets the connection.
+        t.packet(Dir::In, &tcp(theirs, ours, (55781, 8771), 7, 0x04, 0));
+        assert!(t.flows.is_empty());
+    }
+
+    #[test]
+    fn smoltcp_reads_our_advert_as_one() {
+        use tokio_smoltcp::smoltcp::phy::ChecksumCapabilities;
+        use tokio_smoltcp::smoltcp::wire::{Icmpv6Packet, Icmpv6Repr, Ipv6Packet as Ip, NdiscRepr, RawHardwareAddress};
+        let ours = MacAddr(OURS).link_local();
+        let theirs = MacAddr(THEIRS).link_local();
+        let na = neighbor_advert(&ns(theirs, ours, ours), ours, OURS).unwrap();
+        let ip = Ip::new_checked(&na[..]).unwrap();
+        let icmp = Icmpv6Packet::new_checked(ip.payload()).unwrap();
+        let repr = Icmpv6Repr::parse(&ip.src_addr(), &ip.dst_addr(), &icmp, &ChecksumCapabilities::default()).unwrap();
+        match repr {
+            Icmpv6Repr::Ndisc(NdiscRepr::NeighborAdvert { flags, target_addr, lladdr }) => {
+                assert_eq!(flags.bits(), 0x60);
+                assert_eq!(target_addr, ours);
+                assert_eq!(lladdr, Some(RawHardwareAddress::from_bytes(&OURS)));
+            }
+            other => panic!("not an advert: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn checksum_matches_a_known_packet() {
+        // RFC 1071's example words, as a body with zero addresses and no next header, give the
+        // complement of their one's complement sum (0xddf2).
+        let z = Ipv6Addr::UNSPECIFIED;
+        let body = [0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7];
+        // The pseudo-header adds the length (8).
+        assert_eq!(checksum(&z, &z, 0, &body), !(0xddf2u16 + 8));
     }
 }
