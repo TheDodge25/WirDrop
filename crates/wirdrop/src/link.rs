@@ -79,10 +79,12 @@ impl LinkConfig {
     /// a TCP/IP stack in this process, so nothing needs root or a VPN.
     #[cfg(not(windows))]
     pub fn usb_in_app(name: impl Into<String>, mac: [u8; 6], usbfwd_exe: impl Into<PathBuf>) -> Self {
-        LinkConfig {
+        let mut cfg = LinkConfig {
             air_in_flight: AIR_IN_FLIGHT,
             ..LinkConfig::usb(name, mac, usbfwd_exe, PathBuf::new())
-        }
+        };
+        cfg.tuning.follow_far = true;
+        cfg
     }
 }
 
@@ -131,6 +133,9 @@ impl Link {
         }
         if cfg.tuning.roam && cfg.usbfwd.bandwidth_mhz == 80 {
             awdl.roam = roam_blocks(cfg.channel);
+            if cfg.tuning.follow_channels && cfg.tuning.follow_far {
+                awdl.far_hop_us = crate::config::FAR_HOP_US;
+            }
         }
         let mut usb = cfg.usbfwd.clone();
         if cfg.tuning.tx_ampdu {

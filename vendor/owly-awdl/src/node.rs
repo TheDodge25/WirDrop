@@ -163,6 +163,12 @@ pub struct Config {
     /// An iPad on a Wi-Fi network on 44 spent 5 of its 16 slots on our 149 and 10 on 44 and
     /// 48: 50 MB came at 1.6 MB/s on 149 and 12.9 MB/s on 44. Empty: never moves.
     pub roam: Vec<Vec<Channel>>,
+    /// Non-zero: [Config::follow] covers the channels of [Config::roam]'s other 80 MHz too, for a
+    /// radio that moves there in about this long (µs), and unicast keeps this far from the start
+    /// of a slot the radio moved to from another 80 MHz. An iPad on a Wi-Fi network on 44 spent
+    /// up to 5 of its 16 slots on 149 while we sent to it, slots a radio that takes 90 ms to
+    /// move between the two (longer than a slot) loses, and loses the frames it sends into them.
+    pub far_hop_us: u64,
 }
 
 impl Config {
@@ -190,6 +196,7 @@ impl Config {
             tx_addba: false,
             follow: Vec::new(),
             roam: Vec::new(),
+            far_hop_us: 0,
         }
     }
 }
@@ -1007,7 +1014,7 @@ impl Node {
                 let mut moved = 0;
                 for i in 0..SLOTS {
                     let c = theirs.channel(i);
-                    if c != home.0 && self.cfg.follow.iter().any(|f| f.0 == c) {
+                    if c != home.0 && (self.cfg.follow.iter().any(|f| f.0 == c) || self.far(home, Channel(c))) {
                         ours.slots[i] = Channel(c).slot();
                         moved += 1;
                     }
@@ -1102,6 +1109,18 @@ impl Node {
         }
     }
 
+    /// Whether `c`, outside `home`'s 80 MHz, is one [Config::far_hop_us] lets [Config::follow] cover.
+    fn far(&self, home: Channel, c: Channel) -> bool {
+        self.cfg.far_hop_us > 0 && self.cfg.roam.iter().any(|b| b.contains(&c)) && !same_block(&self.cfg.roam, home, c)
+    }
+
+    /// Whether the radio moved to another 80 MHz at the start of the slot `t` is in.
+    fn hopped_far(&self, t: Time) -> bool {
+        let before = self.own_channel(self.clock.slot(t.minus(SLOT_US)));
+        let now = self.own_channel(self.clock.slot(t));
+        before != 0 && now != 0 && before != now && !same_block(&self.cfg.roam, Channel(before), Channel(now))
+    }
+
     fn same_channel(&self, peer: &Peer, t: Time) -> bool {
         let slot = self.clock.slot(t);
         let own = self.own_channel(slot);
@@ -1116,6 +1135,10 @@ impl Node {
         let next = self.clock.next_slot_us(now);
         if !self.same_channel(peer, now) {
             return next;
+        }
+        let far = self.cfg.far_hop_us;
+        if far > 0 && SLOT_US - next < far && self.hopped_far(now) {
+            return far - (SLOT_US - next);
         }
         let g = UNICAST_GUARD_US;
         if next < g {

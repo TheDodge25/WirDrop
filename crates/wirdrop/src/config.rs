@@ -58,7 +58,16 @@ pub struct Tuning {
     /// (owly_awdl::Config::roam), among [ROAM_BLOCKS], and back once it's quiet. 80 MHz only.
     /// An iPad on a Wi-Fi network on 44 sent 50 MB at 1.6 MB/s to us on 149 and 12.9 MB/s on 44.
     pub roam: bool,
+    /// With [Tuning::follow_channels] and [Tuning::roam]: follows the peer into the other of
+    /// [ROAM_BLOCKS] too, hopping there in a few ms (usbfwd's fast hops), and unicast waits
+    /// [FAR_HOP_US] into each slot it hopped to (owly_awdl::Config::far_hop_us).
+    pub follow_far: bool,
 }
+
+/// How long a hop to the other 80 MHz takes at most, from the slot's start: hopbench's lean hops
+/// at 80 MHz between 44 and 149 took 5.1 ms (p50) to 11.2 ms (p95) on the phone, and the move
+/// waits behind the frames already on their way to usbfwd (UdpAir's limit), a few ms.
+pub const FAR_HOP_US: u64 = 16_000;
 
 impl Tuning {
     /// usbfwd로 구동하는 Realtek USB 어댑터 (TP-Link Archer T3U Nano, ipTIME BE6500UA).
@@ -80,6 +89,7 @@ impl Tuning {
             awdl_ext_flags: 0,
             follow_channels: true,
             roam: true,
+            follow_far: false,
         }
     }
 }

@@ -254,6 +254,61 @@ fn a_fixed_radio_follows_a_peer_to_its_other_channel_while_tcp_flows() {
     assert_eq!(tuned, 149);
 }
 
+/// Config::far_hop_us: following covers the other 80 MHz too, for a radio that hops there fast,
+/// and unicast waits out the hop at the start of each slot reached by one (both ways), but not
+/// between two slots in the same 80 MHz.
+#[test]
+fn a_fast_hopping_radio_follows_a_peer_to_its_other_80_mhz() {
+    let radio = RadioConstraints {
+        channel: Channel(44),
+        presence: Presence::Fixed,
+    };
+    let mut cfg = Config::new(US, "owly", radio);
+    cfg.follow = vec![Channel(36), Channel(40), Channel(48)];
+    cfg.roam = vec![[36, 40, 44, 48].map(Channel).to_vec(), [149, 153, 157, 161].map(Channel).to_vec()];
+    cfg.far_hop_us = 16_000;
+    let mut n = Node::new(cfg, START);
+    // As an iPad on a Wi-Fi network on 44 sent it while we sent it a video; 6 is 2.4 GHz.
+    let theirs = [44, 44, 149, 44, 44, 44, 48, 48, 6, 149, 44, 149, 149, 149, 48, 48];
+    let ours = [44, 44, 149, 44, 44, 44, 48, 48, 44, 149, 44, 149, 149, 149, 48, 48];
+    let t = meet(&mut n, &seq(theirs));
+    let t = t.plus(200_000);
+    feed(&mut n, t, &data_from_phone(&tcp_syn()));
+    let t = bulk_from_phone(&mut n, t, 64);
+    let mut at = t.plus(60_000);
+    tick(&mut n, at);
+    assert_eq!(n.following().map(|(m, s)| (m, s.channels())), Some((PHONE, ours)));
+    assert_eq!(n.channel(), Channel(44), "following isn't roaming");
+
+    let tunes = |a: &[Action]| a.iter().filter_map(|a| match a { Action::Tune(c) => Some(c.0), _ => None }).collect::<Vec<_>>();
+    let mut tuned = 44;
+    let mut checked = [false; SLOTS];
+    for _ in 0..40 {
+        bulk_from_phone(&mut n, at, 1);
+        at = at.plus(n.clock().next_slot_us(at) + 500);
+        for c in tunes(&tick(&mut n, at)) {
+            tuned = c;
+        }
+        let slot = n.clock().slot(at);
+        assert_eq!(tuned, ours[slot]);
+        let before = ours[(slot + SLOTS - 1) % SLOTS];
+        let hopped = (before == 149) != (ours[slot] == 149);
+        let wait = n.send_wait(PHONE, at);
+        if theirs[slot] != ours[slot] {
+            continue;
+        }
+        if hopped {
+            // 500 µs into the slot (and a little for the timer).
+            assert!(wait.is_some_and(|w| w > 15_000 && w <= 15_500), "slot {slot}: {wait:?}");
+            assert_eq!(n.send_wait(PHONE, at.plus(16_000)), Some(0), "slot {slot}");
+        } else if theirs[(slot + SLOTS - 1) % SLOTS] == ours[slot] {
+            assert_eq!(wait, Some(0), "slot {slot}");
+        }
+        checked[slot] = true;
+    }
+    assert!(checked[2] && checked[3] && checked[9] && checked[12], "{checked:?}");
+}
+
 /// Config::roam: once the peer that sends to us spends more of its slots in another 80 MHz than
 /// in ours, our own channel moves there (its most used primary channel), following it over the
 /// rest of that 80 MHz; once no peer has sent to us for ROAM_IDLE_US, back where we started.

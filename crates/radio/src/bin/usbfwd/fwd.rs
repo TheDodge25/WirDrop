@@ -19,7 +19,9 @@
 //!     USBFWD_VID / USBFWD_PID       어댑터 (기본: 꽂혀 있는 것, RTL8912AU 0bda:8912가 먼저, 아니면
 //!                                   2357:012e TP-Link Archer T3U Nano)
 //!     USBFWD_COUNTRY=KR             RTL8912AU 송신 출력 한도의 나라 (ISO 3166 두 글자)
-//!     USBFWD_RETRY_LIMIT            유니캐스트 프레임의 하드웨어 재전송 횟수 (기본 8, RTL8912AU 32)
+//!     USBFWD_RETRY_LIMIT            유니캐스트 프레임의 하드웨어 재전송 횟수 (기본 32)
+//!     USBFWD_FAST_HOPS=0            RTL8822B: 전에 있던 다른 80 MHz로는 다른 레지스터만 써서 옮기기를
+//!                                   끔 (기본 켬; 끄면 옮길 때마다 채널 전환과 IQK, 약 90 ms)
 //!     USBFWD_TX_POWER               모든 속도에 쓰는 고정 TXAGC 지수
 //!     USBFWD_DATA_VHT=nss/mcs[/sgi[/ldpc]]  채널 전체 폭을 쓰는 이 VHT 속도로 유니캐스트 데이터
 //!     USBFWD_FAR_VHT=...            USBFWD_FAR_RSSI보다 약하게 들리는 상대에게 쓰는 속도
@@ -65,7 +67,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering::Re
 use std::time::{Duration, Instant};
 
 use wirdrop_radio::dm::{Dm, rssi_of};
-use wirdrop_radio::radio::{AWDL_BSSID, C2h, RATE_CODES, mac_str, rate_name, rate_streams};
+use wirdrop_radio::radio::{AWDL_BSSID, C2h, RATE_CODES, Tuned, mac_str, rate_name, rate_streams};
 use wirdrop_radio::rtl8822b::{RXERR_MAC_DROP, RXERR_VHT_OK};
 use wirdrop_radio::{Config, Radio, RxFrame, TxFrame, TxRate, Usb, UsbId, rtl8922a};
 
@@ -193,8 +195,12 @@ struct Stats {
     move_us: AtomicU64,
     move_max_us: AtomicU64,
     move_fail: AtomicU64,
-    /// Of those, moves to another 80 MHz ([Radio::tune]).
+    /// Of those, moves to another 80 MHz ([Radio::tune]): switches with an IQK, and hops (their
+    /// time, summed and the longest, µs).
     home_moves: AtomicU64,
+    hops: AtomicU64,
+    hop_us: AtomicU64,
+    hop_max_us: AtomicU64,
     /// 처음 채널이 아닌 주 채널에 있을 때 우리에게 온 데이터 프레임.
     rx_to_us_moved: AtomicU64,
 }
@@ -1110,6 +1116,10 @@ impl Relay {
                 g(&s.rx_to_us_moved)
             );
         }
+        let hops = g(&s.hops);
+        if let Some(avg) = g(&s.hop_us).checked_div(hops) {
+            log!("hops to another 80 MHz {hops} (avg {avg} us, max {} us)", g(&s.hop_max_us));
+        }
         if self.reorder_ms > 0 {
             log!(
                 "reorder held {} dup {} old {} skip {} bar {}",
@@ -1548,6 +1558,7 @@ fn run() -> io::Result<()> {
         ampdu_density,
         country,
         usb_tx_agg,
+        fast_hops: env_num::<u8>("USBFWD_FAST_HOPS").unwrap_or(1) != 0,
         ..Config::default()
     };
     let mut radio = Radio::open(cfg.clone())?;
@@ -1811,13 +1822,23 @@ fn move_primary(radio: &Radio, relay: &Relay, ch: u8) {
     let s = &relay.stats;
     let t = Instant::now();
     match radio.tune(ch) {
-        Ok(true) => {
+        Ok(Tuned::Switched) => {
             let from = relay.home.swap(ch, Relaxed);
             relay.primary.store(ch, Relaxed);
             s.home_moves.fetch_add(1, Relaxed);
             log!("moved from channel {from}'s {} MHz to channel {ch}'s in {} ms", radio.cfg.bw_mhz, t.elapsed().as_millis());
         }
-        Ok(false) => {
+        Ok(Tuned::Hopped) => {
+            let us = t.elapsed().as_micros() as u64;
+            let from = relay.home.swap(ch, Relaxed);
+            relay.primary.store(ch, Relaxed);
+            s.hop_us.fetch_add(us, Relaxed);
+            s.hop_max_us.fetch_max(us, Relaxed);
+            if s.hops.fetch_add(1, Relaxed) < 3 {
+                log!("hopped from channel {from}'s {} MHz to channel {ch}'s in {us} us", radio.cfg.bw_mhz);
+            }
+        }
+        Ok(Tuned::Primary) => {
             let us = t.elapsed().as_micros() as u64;
             relay.primary.store(ch, Relaxed);
             s.move_us.fetch_add(us, Relaxed);

@@ -1,5 +1,6 @@
 //! 중계기가 쓰는 무선: 올리기, 프레임 받기, 프레임 보내기. 어댑터는 두 가지입니다: RTL8812BU/
 //! RTL8822BU(TP-Link Archer T3U Nano, rtw88에서 옮김)와 RTL8912AU(ipTIME BE6500UA, rtw89에서 옮김).
+use std::collections::HashMap;
 use std::io;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -7,6 +8,7 @@ use std::time::Instant;
 
 use crate::chip::err;
 use crate::generated::regs::*;
+use crate::rtl8822b::hop::{self, ChannelWrites};
 use crate::rtl8822b::phy::{Bw, Channel};
 use crate::rtl8822b::{RX_DESC_SIZE, Rtl8822b, TX_DESC_SIZE, checksum};
 use crate::rtl8922a::{self, HwRate, Rtl8922a, rx as rx89};
@@ -81,6 +83,10 @@ pub struct Config {
     pub country: Option<[u8; 2]>,
     /// RTL8912AU: USB 전송 하나에 담는 프레임 한도 ([rtl8922a::Rtl8922a::send_many]).
     pub usb_tx_agg: rtl8922a::TxAgg,
+    /// RTL8822B: [Radio::tune] to another 80 MHz it has been on before writes only the registers
+    /// that differ ([hop::plan_lean]), about 5 ms on the phone (hopbench, 80 MHz, 44 <-> 149: p50
+    /// 5.1 ms, p95 11.2 ms) against 90 ms for a channel switch and IQK, more than an AWDL slot.
+    pub fast_hops: bool,
 }
 
 impl Default for Config {
@@ -98,6 +104,7 @@ impl Default for Config {
             ampdu_density: 6,
             country: None,
             usb_tx_agg: rtl8922a::TxAgg::new(16, 20 << 10),
+            fast_hops: true,
         }
     }
 }
@@ -258,6 +265,20 @@ pub struct Radio {
     peers: Mutex<Peers>,
     /// The channel whose 80 MHz the radio is on: cfg.channel, or where [Radio::tune] moved it.
     home: AtomicU8,
+    /// RTL8822B: the register writes of each channel switch [Radio::tune] made, by centre channel,
+    /// for [Config::fast_hops].
+    hops: Mutex<HashMap<u8, ChannelWrites>>,
+}
+
+/// What [Radio::tune] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tuned {
+    /// Moved the primary channel within the 80 MHz the radio was on.
+    Primary,
+    /// Switched to another 80 MHz with a new IQK.
+    Switched,
+    /// Hopped to another 80 MHz it had been on before ([Config::fast_hops]): no IQK.
+    Hopped,
 }
 
 /// RTL8922A가 MACID를 주는 상대 수 (MACID 1..=PEER_SLOTS).
@@ -317,6 +338,7 @@ impl Radio {
             home: AtomicU8::new(cfg.channel),
             cfg,
             peers: Mutex::default(),
+            hops: Mutex::default(),
         };
         radio.configure_rtw88()?;
         tracing::info!("radio up at {} ms", t.elapsed().as_millis());
@@ -361,6 +383,7 @@ impl Radio {
             home: AtomicU8::new(cfg.channel),
             cfg,
             peers: Mutex::default(),
+            hops: Mutex::default(),
         })
     }
 
@@ -476,17 +499,38 @@ impl Radio {
 
     /// Moves the radio to `channel`: within the 80 MHz it's on, only the primary channel
     /// ([Radio::set_primary], about a millisecond); elsewhere a full channel switch with the
-    /// same settings as at start and a new IQK (about a tenth of a second), after which
-    /// `channel` is the radio's new home. Says whether it was the latter.
-    pub fn tune(&self, channel: u8) -> io::Result<bool> {
+    /// same settings as at start and a new IQK (about a tenth of a second), or, between two 80 MHz
+    /// it switched to before, a hop ([Config::fast_hops]). `channel` is then the radio's home.
+    pub fn tune(&self, channel: u8) -> io::Result<Tuned> {
         let Chip::Rtw88(c) = &self.chip else {
-            return self.set_primary(channel).map(|()| false);
+            return self.set_primary(channel).map(|()| Tuned::Primary);
         };
         let (home, to) = (Channel::new(self.home(), self.cfg.bw_mhz), Channel::new(channel, self.cfg.bw_mhz));
         if to.center == home.center && to.bw == home.bw {
-            return self.set_primary(channel).map(|()| false);
+            return self.set_primary(channel).map(|()| Tuned::Primary);
         }
-        c.set_channel(to)?;
+        let mut hops = self.hops.lock().unwrap();
+        if self.cfg.fast_hops
+            && let (Some(from), Some(rec)) = (hops.get(&home.center), hops.get(&to.center))
+        {
+            c.apply_hop(&hop::plan_lean(from, rec))?;
+            self.home.store(channel, Ordering::Relaxed);
+            // Recorded on whichever primary channel took it there, and the one we left may have
+            // moved since ([Radio::set_primary]): neither is in the plan.
+            c.set_primary(to)?;
+            if let Some(p) = self.cfg.tx_power {
+                c.set_tx_power(p)?;
+            }
+            if let Some(igi) = self.cfg.igi {
+                c.set_igi(igi)?;
+            }
+            return Ok(Tuned::Hopped);
+        }
+        // Recorded for the hops back. The 80 MHz it started on is recorded the first time it
+        // switches back there (the switch at start isn't).
+        let rec = c.record_channel(to)?;
+        hops.insert(to.center, rec);
+        drop(hops);
         // From here on the radio is on the new channel, whatever IQK says.
         self.home.store(channel, Ordering::Relaxed);
         if let Some(p) = self.cfg.tx_power {
@@ -499,7 +543,7 @@ impl Radio {
         if let Some(igi) = self.cfg.igi {
             c.set_igi(igi)?;
         }
-        Ok(true)
+        Ok(Tuned::Switched)
     }
 
     fn fill_desc(&self, d: &mut [u8], f: &TxFrame) {

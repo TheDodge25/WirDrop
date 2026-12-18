@@ -15,6 +15,7 @@
 //! --wake-external: the app sends the AirDrop BLE wake advert itself (Android has no BLE here).
 //! --air-in-flight N (Android, Linux): frames on their way to the radio at most before our data
 //! waits (LinkConfig::air_in_flight; default 128, 0 = no limit, as before 0.7.8).
+//! --no-follow-far (Android, Linux): don't follow the peer into the other 80 MHz (as before 0.8).
 //!
 //! 옵션: --name NAME (기본: 컴퓨터 이름), --usbfwd PATH, --wintun PATH, --state DIR, --apple-id
 //! DIR|none, --channel N, --no-tx-ampdu (상대에게 Block Ack 세션과 A-MPDU 안 씀), --rx-stbc (STBC
@@ -55,6 +56,8 @@ struct Args {
     tx_ampdu: bool,
     /// Move our channel to where the peer sending to us spends its slots (Tuning::roam).
     roam: bool,
+    /// Follow the peer into the other 80 MHz too (Tuning::follow_far), where the default allows.
+    follow_far: bool,
     rx_stbc: bool,
     beamformee: bool,
     data_vht: Option<String>,
@@ -95,6 +98,7 @@ fn parse() -> io::Result<Args> {
         fd_stdin: false,
         tx_ampdu: true,
         roam: true,
+        follow_far: true,
         rx_stbc: false,
         beamformee: false,
         data_vht: None,
@@ -121,6 +125,7 @@ fn parse() -> io::Result<Args> {
             "--stop-file" => a.stop_file = Some(value()?.into()),
             "--fd-stdin" => a.fd_stdin = true,
             "--no-roam" => a.roam = false,
+            "--no-follow-far" => a.follow_far = false,
             "--tx-ampdu" => a.tx_ampdu = true,
             "--no-tx-ampdu" => a.tx_ampdu = false,
             "--rx-stbc" => a.rx_stbc = true,
@@ -182,6 +187,7 @@ async fn main() -> io::Result<()> {
     config.channel = args.channel;
     config.tuning.tx_ampdu = args.tx_ampdu;
     config.tuning.roam = args.roam;
+    config.tuning.follow_far &= args.follow_far;
     config.tuning.rx_stbc = args.rx_stbc;
     config.tuning.beamformee = args.beamformee;
     // Unicast data at a VHT rate across the whole 80 MHz, as the pure TCP ACKs already go. Left
