@@ -1,11 +1,21 @@
 package dev.p8p.usbbench;
 
+import android.Manifest;
 import android.app.Activity;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothManager;
+import android.bluetooth.le.AdvertiseCallback;
+import android.bluetooth.le.AdvertiseData;
+import android.bluetooth.le.AdvertiseSettings;
+import android.bluetooth.le.BluetoothLeAdvertiser;
 import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.net.Uri;
 import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.hardware.usb.UsbDevice;
@@ -16,6 +26,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.provider.OpenableColumns;
 import android.system.Os;
 import android.system.OsConstants;
 import android.view.WindowInsets;
@@ -29,8 +40,12 @@ import android.widget.TextView;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileDescriptor;
+import java.io.FileOutputStream;
 import java.io.FileWriter;
+import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -46,6 +61,9 @@ import java.util.Locale;
  *   and an AirDrop receiver on a TCP/IP stack inside the process, and starts usbfwd
  *   (libusbfwd.so), the adapter's driver, which takes the adapter's usbfs fd from its stdin.
  *   Requests are accepted automatically; files go to Android/data/dev.p8p.usbbench/files/AirDrop/.
+ * - Send: files picked here or shared to this app from any other (Android's share menu) go to the
+ *   first AirDrop receiver found, or the one named with --to NAME. While it looks, this app sends
+ *   the AirDrop BLE advert that wakes nearby Apple devices (the engine has no Bluetooth here).
  *
  * Android gives an app a usbfs file descriptor for a device once the user allows access. A child
  * process doesn't inherit an app's descriptors (ProcessBuilder closes all but 0-2), so the fd is
@@ -58,7 +76,12 @@ public class MainActivity extends Activity {
     private static final int[][] ADAPTERS = {{0x2357, 0x012e}};
     private static final String DEFAULT_ARGS = "--channels 44,149 --bw 80 --hops 100 --dwell-ms 50 --mode full,fast,lean,lean+xtal,lean+rxpsel,lean+igi,lean+cck --interleave --dump";
 
-    private enum Job { HOPS, HOPS_SPIN, AIRDROP }
+    private enum Job { HOPS, HOPS_SPIN, AIRDROP, SEND }
+
+    private static final int PICK_FILES = 1;
+    private static final int ASK_BLUETOOTH = 2;
+    /** Apple's Bluetooth company ID, the key of the AirDrop advert's manufacturer data. */
+    private static final int APPLE = 0x004c;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private TextView log;
@@ -70,6 +93,11 @@ public class MainActivity extends Activity {
     private Button receive;
     private EditText airdropOpts;
     private Button stop;
+    private Button send;
+    /** The files of the next or current send, copied into our cache. */
+    private final List<File> outgoing = new ArrayList<>();
+    private BluetoothLeAdvertiser advertiser;
+    private AdvertiseCallback advertising;
     private volatile boolean running;
     private volatile Job job = Job.HOPS;
 
@@ -108,10 +136,13 @@ public class MainActivity extends Activity {
         // channel, when that's 36-48 or 149-161).
         receive.setOnClickListener(v -> begin(Job.AIRDROP));
         airdropOpts = new EditText(this);
-        airdropOpts.setHint("options for Receive AirDrop (optional), e.g. --no-roam or --data-vht off");
+        airdropOpts.setHint("AirDrop options (optional), e.g. --to \"iPad name\" or --no-roam");
         airdropOpts.setTextSize(13);
+        send = new Button(this);
+        send.setText("Send files to an Apple device...");
+        send.setOnClickListener(v -> pickFiles());
         stop = new Button(this);
-        stop.setText("Stop receiving");
+        stop.setText("Stop");
         stop.setEnabled(false);
         stop.setOnClickListener(v -> stopReceiving());
         hopLabel = new TextView(this);
@@ -133,6 +164,7 @@ public class MainActivity extends Activity {
         scroll = new ScrollView(this);
         scroll.addView(log);
         root.addView(receive);
+        root.addView(send);
         root.addView(stop);
         root.addView(airdropOpts);
         root.addView(hopLabel);
@@ -145,11 +177,203 @@ public class MainActivity extends Activity {
         UsbDevice d = find();
         say(d == null ? "Plug in the adapter (USB-C OTG), then tap a button."
                 : "Adapter found: " + String.format(Locale.ROOT, "%04x:%04x", d.getVendorId(), d.getProductId()));
+        shared(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent i) {
+        super.onNewIntent(i);
+        setIntent(i);
+        shared(i);
+    }
+
+    /** Files shared to us from another app's share menu: send them. */
+    private void shared(Intent i) {
+        if (i == null) return;
+        List<Uri> uris = new ArrayList<>();
+        if (Intent.ACTION_SEND.equals(i.getAction())) {
+            Uri u = i.getParcelableExtra(Intent.EXTRA_STREAM, Uri.class);
+            if (u != null) uris.add(u);
+        } else if (Intent.ACTION_SEND_MULTIPLE.equals(i.getAction())) {
+            ArrayList<Uri> us = i.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri.class);
+            if (us != null) uris.addAll(us);
+        } else {
+            return;
+        }
+        // Handled once: not again when the activity is recreated.
+        i.setAction(Intent.ACTION_MAIN);
+        if (uris.isEmpty()) {
+            say("Only files can be sent for now, not text or links.");
+            return;
+        }
+        sendUris(uris);
+    }
+
+    private void pickFiles() {
+        if (running) return;
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("*/*")
+                .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        startActivityForResult(i, PICK_FILES);
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req != PICK_FILES || res != RESULT_OK || data == null) return;
+        List<Uri> uris = new ArrayList<>();
+        if (data.getClipData() != null) {
+            for (int k = 0; k < data.getClipData().getItemCount(); k++) uris.add(data.getClipData().getItemAt(k).getUri());
+        } else if (data.getData() != null) {
+            uris.add(data.getData());
+        }
+        if (!uris.isEmpty()) sendUris(uris);
+    }
+
+    /** Copies the files into our cache (the engine takes paths), then sends them. */
+    private void sendUris(List<Uri> uris) {
+        if (running) {
+            say("Busy: stop first, then send.");
+            return;
+        }
+        setRunning(true);
+        new Thread(() -> {
+            File dir = new File(getCacheDir(), "outgoing");
+            File[] old = dir.listFiles();
+            if (old != null) for (File f : old) f.delete();
+            dir.mkdirs();
+            List<File> files = new ArrayList<>();
+            try {
+                for (Uri u : uris) {
+                    File f = new File(dir, uniqueName(dir, displayName(u)));
+                    try (InputStream in = getContentResolver().openInputStream(u);
+                         OutputStream out = new FileOutputStream(f)) {
+                        if (in == null) throw new java.io.IOException("can't open " + u);
+                        byte[] buf = new byte[1 << 16];
+                        int n;
+                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    }
+                    files.add(f);
+                    say("To send: " + f.getName() + " (" + String.format(Locale.ROOT, "%.2f", f.length() / 1e6) + " MB)");
+                }
+            } catch (Exception e) {
+                say("Couldn't read the files: " + e);
+                setRunning(false);
+                return;
+            }
+            ui.post(() -> {
+                synchronized (outgoing) {
+                    outgoing.clear();
+                    outgoing.addAll(files);
+                }
+                setRunning(false);
+                if (checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE) == PackageManager.PERMISSION_GRANTED) {
+                    begin(Job.SEND);
+                } else {
+                    say("Asking for Bluetooth (Nearby devices) access, to wake Apple devices...");
+                    requestPermissions(new String[]{Manifest.permission.BLUETOOTH_ADVERTISE}, ASK_BLUETOOTH);
+                }
+            });
+        }, "copy").start();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int req, String[] perms, int[] grants) {
+        super.onRequestPermissionsResult(req, perms, grants);
+        if (req != ASK_BLUETOOTH) return;
+        if (grants.length == 0 || grants[0] != PackageManager.PERMISSION_GRANTED) {
+            say("No Bluetooth access: only an Apple device whose AirDrop is already awake will be found.");
+        }
+        begin(Job.SEND);
+    }
+
+    private String displayName(Uri u) {
+        try (Cursor c = getContentResolver().query(u, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst() && !c.isNull(0)) {
+                String n = c.getString(0).replaceAll("[/\\\\\\x00]", "_").trim();
+                if (!n.isEmpty() && !n.equals(".") && !n.equals("..")) return n;
+            }
+        } catch (Exception ignored) {
+        }
+        String last = u.getLastPathSegment();
+        return last == null || last.isEmpty() ? "file" : last.replaceAll("[/\\\\\\x00:]", "_");
+    }
+
+    private static String uniqueName(File dir, String name) {
+        if (!new File(dir, name).exists()) return name;
+        int dot = name.lastIndexOf('.');
+        String base = dot > 0 ? name.substring(0, dot) : name, ext = dot > 0 ? name.substring(dot) : "";
+        for (int k = 2; ; k++) {
+            String n = base + " (" + k + ")" + ext;
+            if (!new File(dir, n).exists()) return n;
+        }
+    }
+
+    /**
+     * Starts the AirDrop BLE advert: Apple's manufacturer data, an AirDrop TLV (type 5, 18 bytes) with
+     * a random 3-byte tag and zero contact hashes, which wakes Apple devices in "Everyone" mode
+     * (owly-airdrop proto::ble). Every 100 ms, as Apple devices expect.
+     */
+    private void startWake() {
+        if (checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE) != PackageManager.PERMISSION_GRANTED) return;
+        BluetoothManager bm = getSystemService(BluetoothManager.class);
+        BluetoothAdapter a = bm == null ? null : bm.getAdapter();
+        if (a == null || !a.isEnabled()) {
+            say("Bluetooth is off: turn it on so Apple devices nearby wake up for AirDrop.");
+            return;
+        }
+        advertiser = a.getBluetoothLeAdvertiser();
+        if (advertiser == null) {
+            say("This phone can't send a Bluetooth advert right now.");
+            return;
+        }
+        byte[] tag = new byte[3];
+        new SecureRandom().nextBytes(tag);
+        byte[] payload = {0x05, 0x12, 0x40, tag[0], tag[1], tag[2], 0, 0, 0, 0, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        AdvertiseSettings settings = new AdvertiseSettings.Builder()
+                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+                .setConnectable(false)
+                .setTimeout(0)
+                .build();
+        AdvertiseData data = new AdvertiseData.Builder()
+                .setIncludeDeviceName(false)
+                .setIncludeTxPowerLevel(false)
+                .addManufacturerData(APPLE, payload)
+                .build();
+        advertising = new AdvertiseCallback() {
+            @Override
+            public void onStartSuccess(AdvertiseSettings s) {
+                say("Bluetooth wake advert on: Apple devices nearby in Everyone mode should turn AirDrop on.");
+            }
+
+            @Override
+            public void onStartFailure(int code) {
+                say("Bluetooth wake advert failed (code " + code + ").");
+                advertising = null;
+            }
+        };
+        try {
+            advertiser.startAdvertising(settings, data, advertising);
+        } catch (SecurityException e) {
+            say("Bluetooth wake advert not allowed: " + e.getMessage());
+            advertising = null;
+        }
+    }
+
+    private void stopWake() {
+        try {
+            if (advertiser != null && advertising != null) advertiser.stopAdvertising(advertising);
+        } catch (SecurityException ignored) {
+        }
+        advertising = null;
     }
 
     @Override
     protected void onDestroy() {
         stopReceiving();
+        stopWake();
         unregisterReceiver(permission);
         super.onDestroy();
     }
@@ -169,7 +393,7 @@ public class MainActivity extends Activity {
     }
 
     private void stopReceiving() {
-        if (running && job == Job.AIRDROP) {
+        if (running && (job == Job.AIRDROP || job == Job.SEND)) {
             try {
                 if (stopFile().createNewFile()) say("Stopping...");
             } catch (Exception e) {
@@ -204,7 +428,20 @@ public class MainActivity extends Activity {
     private List<String> command() {
         String lib = getApplicationInfo().nativeLibraryDir;
         List<String> cmd = new ArrayList<>();
-        if (job == Job.AIRDROP) {
+        if (job == Job.SEND) {
+            cmd.addAll(Arrays.asList(lib + "/libwirdrop.so", "send"));
+            synchronized (outgoing) {
+                for (File f : outgoing) cmd.add(f.getAbsolutePath());
+            }
+            cmd.addAll(Arrays.asList("--fd-stdin", "--wake-external", "--wait", "90",
+                    "--usbfwd", lib + "/libusbfwd.so",
+                    "--state", new File(getFilesDir(), "state").getAbsolutePath(),
+                    "--save", new File(getExternalFilesDir(null), "AirDrop").getAbsolutePath(),
+                    "--name", Build.MODEL,
+                    "--stop-file", stopFile().getAbsolutePath()));
+            String extra = airdropOpts.getText().toString().trim();
+            if (!extra.isEmpty()) cmd.addAll(splitOptions(extra));
+        } else if (job == Job.AIRDROP) {
             File save = new File(getExternalFilesDir(null), "AirDrop");
             cmd.addAll(Arrays.asList(lib + "/libwirdrop.so", "receive", "--accept-all", "--fd-stdin",
                     "--usbfwd", lib + "/libusbfwd.so",
@@ -213,7 +450,7 @@ public class MainActivity extends Activity {
                     "--name", Build.MODEL,
                     "--stop-file", stopFile().getAbsolutePath()));
             String extra = airdropOpts.getText().toString().trim();
-            if (!extra.isEmpty()) cmd.addAll(Arrays.asList(extra.split("\\s+")));
+            if (!extra.isEmpty()) cmd.addAll(splitOptions(extra));
         } else {
             cmd.add(lib + "/libhopbench.so");
             cmd.addAll(Arrays.asList(args.getText().toString().trim().split("\\s+")));
@@ -224,6 +461,14 @@ public class MainActivity extends Activity {
         return cmd;
     }
 
+    /** Splits options on spaces, keeping "quoted words" (a device name) together. */
+    private static List<String> splitOptions(String s) {
+        List<String> out = new ArrayList<>();
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\"([^\"]*)\"|(\\S+)").matcher(s);
+        while (m.find()) out.add(m.group(1) != null ? m.group(1) : m.group(2));
+        return out;
+    }
+
     private void runJob(UsbDevice d) {
         UsbManager m = getSystemService(UsbManager.class);
         UsbDeviceConnection conn = m.openDevice(d);
@@ -232,13 +477,14 @@ public class MainActivity extends Activity {
             setRunning(false);
             return;
         }
-        boolean airdrop = job == Job.AIRDROP;
+        boolean airdrop = job == Job.AIRDROP || job == Job.SEND;
+        boolean sending = job == Job.SEND;
         if (airdrop) {
             stopFile().delete();
             ui.post(() -> getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON));
         }
         String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
-        File out = new File(getExternalFilesDir(null), (airdrop ? "airdrop-" : "hopbench-") + stamp + ".txt");
+        File out = new File(getExternalFilesDir(null), (sending ? "send-" : airdrop ? "airdrop-" : "hopbench-") + stamp + ".txt");
         List<String> cmd = command();
         String cmdLine = "$ " + new File(cmd.get(0)).getName() + " " + String.join(" ", cmd.subList(1, cmd.size()));
         say(cmdLine);
@@ -263,6 +509,7 @@ public class MainActivity extends Activity {
                     Os.close(devnull);
                 }
             }
+            if (sending) ui.post(this::startWake);
             if (airdrop) say("Starting the radio and AirDrop (a few seconds)...");
             try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
                 String line;
@@ -280,6 +527,7 @@ public class MainActivity extends Activity {
             if (p != null) p.destroy();
         } finally {
             conn.close();
+            if (sending) ui.post(this::stopWake);
             if (airdrop) ui.post(() -> getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON));
             setRunning(false);
         }
@@ -287,11 +535,12 @@ public class MainActivity extends Activity {
 
     private void setRunning(boolean r) {
         running = r;
-        boolean airdrop = job == Job.AIRDROP;
+        boolean airdrop = job == Job.AIRDROP || job == Job.SEND;
         ui.post(() -> {
             run.setEnabled(!r);
             runSpin.setEnabled(!r);
             receive.setEnabled(!r);
+            send.setEnabled(!r);
             stop.setEnabled(r && airdrop);
         });
     }

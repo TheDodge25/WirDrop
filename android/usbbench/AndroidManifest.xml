@@ -1,13 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- A test app for WirDrop on Android: asks for USB access to the Wi-Fi adapter and runs, on the
-     usbfs fd it gets, either hopbench (libhopbench.so, receive only) or the AirDrop receiver
-     (libwirdrop.so, which starts the adapter's driver libusbfwd.so). -->
+     usbfs fd it gets, either hopbench (libhopbench.so, receive only) or AirDrop, receiving or
+     sending (libwirdrop.so, which starts the adapter's driver libusbfwd.so). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.p8p.usbbench">
 
     <uses-feature android:name="android.hardware.usb.host" android:required="true" />
     <!-- Sockets at all, even loopback ones: the receiver and the driver talk over loopback UDP. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Sending: the AirDrop BLE advert that wakes nearby Apple devices (no scanning, no location). -->
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
 
     <application
         android:label="P8P USB bench"
@@ -24,6 +27,13 @@
             </intent-filter>
             <intent-filter>
                 <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+            <!-- "Share" from any app: the files go out over AirDrop. -->
+            <intent-filter android:label="AirDrop (P8P)">
+                <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
             </intent-filter>
             <meta-data
                 android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"

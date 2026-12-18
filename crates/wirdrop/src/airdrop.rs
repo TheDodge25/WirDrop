@@ -449,6 +449,12 @@ impl Discovery {
         self.wake.is_some()
     }
 
+    /// The wake advert is sent by someone else (an Android app through its own Bluetooth API):
+    /// knocking ([Discovery::knock_peers]) goes on as it does while our own advert is up.
+    pub fn set_external_wake(&mut self, on: bool) {
+        self.waking.send_replace(on || self.wake.is_some());
+    }
+
     /// 다음으로 찾았거나 잃은 받는 기기. 찾기가 멈추면 None. 취소해도 안전해 select! 반복문에 둘 수
     /// 있습니다.
     pub async fn next(&mut self) -> Option<Discovered> {

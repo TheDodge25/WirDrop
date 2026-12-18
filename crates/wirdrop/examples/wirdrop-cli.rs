@@ -7,7 +7,9 @@
 //! (stdin is the adapter then, not a terminal).
 //!
 //!     wirdrop-cli receive [--save DIR] [--accept-all]
-//!     wirdrop-cli send FILE... [--to NAME] [--wait SECS]
+//!     wirdrop-cli send FILE... [--to NAME] [--wait SECS] [--wake-external]
+//!
+//! --wake-external: the app sends the AirDrop BLE wake advert itself (Android has no BLE here).
 //!
 //! 옵션: --name NAME (기본: 컴퓨터 이름), --usbfwd PATH, --wintun PATH, --state DIR, --apple-id
 //! DIR|none, --channel N, --no-tx-ampdu (상대에게 Block Ack 세션과 A-MPDU 안 씀), --rx-stbc (STBC
@@ -49,6 +51,8 @@ struct Args {
     rx_stbc: bool,
     beamformee: bool,
     data_vht: Option<String>,
+    /// The app sends the BLE wake advert itself (Android): don't try to, and knock as if we did.
+    wake_external: bool,
 }
 
 fn bad(msg: impl Into<String>) -> io::Error {
@@ -85,6 +89,7 @@ fn parse() -> io::Result<Args> {
         rx_stbc: false,
         beamformee: false,
         data_vht: None,
+        wake_external: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -111,6 +116,7 @@ fn parse() -> io::Result<Args> {
             "--rx-stbc" => a.rx_stbc = true,
             "--beamformee" => a.beamformee = true,
             "--data-vht" => a.data_vht = Some(value()?),
+            "--wake-external" => a.wake_external = true,
             s if s.starts_with("--") => return Err(bad(format!("unknown option {s}"))),
             s if a.cmd.is_empty() => a.cmd = s.to_string(),
             s => a.files.push(s.into()),
@@ -122,7 +128,7 @@ fn parse() -> io::Result<Args> {
     if a.save.as_os_str().is_empty() {
         return Err(bad("give --save DIR"));
     }
-    if a.fd_stdin && !a.accept_all {
+    if a.fd_stdin && a.cmd == "receive" && !a.accept_all {
         return Err(bad("--fd-stdin needs --accept-all: stdin is the adapter, not a terminal"));
     }
     match a.cmd.as_str() {
@@ -276,7 +282,12 @@ async fn ask_yes_no() -> bool {
 }
 
 async fn send(args: &Args, link: &mut Link, identity: &Identity, profile: &Profile) -> io::Result<()> {
-    let mut discovery = Discovery::start(link.interface(), identity, profile, true).await?;
+    let mut discovery = Discovery::start(link.interface(), identity, profile, !args.wake_external).await?;
+    if args.wake_external {
+        discovery.set_external_wake(true);
+    }
+    // Phones the advert woke but that don't answer mDNS: /Discover to each AWDL peer.
+    discovery.knock_peers(link.peers());
     println!("looking for receivers ({} s)", args.wait);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(args.wait);
     let target = loop {
