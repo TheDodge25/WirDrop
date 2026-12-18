@@ -11,8 +11,8 @@
 //!
 //! 옵션: --name NAME (기본: 컴퓨터 이름), --usbfwd PATH, --wintun PATH, --state DIR, --apple-id
 //! DIR|none, --channel N, --no-tx-ampdu (상대에게 Block Ack 세션과 A-MPDU 안 씀), --rx-stbc (STBC
-//! 수신 알림), --beamformee (상대가 우리 쪽으로 빔포밍), --data-vht NSS/MCS (유니캐스트 데이터
-//! 속도, 기본 2/5), --stop-file PATH (이 파일이 생기면 멈춤).
+//! 수신 알림), --beamformee (상대가 우리 쪽으로 빔포밍), --data-vht NSS/MCS|off (유니캐스트 데이터
+//! 속도, 기본 1/2; off는 54 Mbit/s 레거시), --stop-file PATH (이 파일이 생기면 멈춤).
 use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -22,6 +22,10 @@ use tokio::sync::mpsc;
 use wirdrop::FirewallRules;
 use wirdrop::airdrop::{self, Offer, Payload, ReceiverEvent, SendEvent};
 use wirdrop::{Discovered, Discovery, Identity, Link, LinkConfig, Profile, State};
+
+/// The unicast data rate without --data-vht (NSS/MCS): one stream, QPSK 3/4, across the whole
+/// channel. With it an iPad heard the answers it missed at the legacy rate (phone11 logs).
+const DATA_VHT: &str = "1/2";
 
 struct Args {
     cmd: String,
@@ -156,7 +160,12 @@ async fn main() -> io::Result<()> {
     config.tuning.roam = args.roam;
     config.tuning.rx_stbc = args.rx_stbc;
     config.tuning.beamformee = args.beamformee;
-    config.usbfwd.data_vht = args.data_vht.clone();
+    // Unicast data at a VHT rate across the whole 80 MHz, as the pure TCP ACKs already go. Left
+    // unset, it went out as 54 Mbit/s legacy OFDM on the primary 20 MHz only, retried at that rate:
+    // an iPad close by missed half our TLS and HTTP answers (9 of 18 sampled frames failed) while
+    // it heard every ACK, and gave up on us; at VHT 1/2 it found us and took the file (phone10,
+    // phone11 logs). `--data-vht off` brings the legacy rate back.
+    config.usbfwd.data_vht = Some(args.data_vht.clone().unwrap_or_else(|| DATA_VHT.into()));
     let started = Instant::now();
     let mut link = tokio::task::spawn_blocking(move || Link::start(config))
         .await

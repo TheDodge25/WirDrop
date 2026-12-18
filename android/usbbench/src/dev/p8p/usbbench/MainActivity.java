@@ -62,6 +62,7 @@ public class MainActivity extends Activity {
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private TextView log;
+    private TextView hopLabel;
     private ScrollView scroll;
     private EditText args;
     private Button run;
@@ -107,12 +108,15 @@ public class MainActivity extends Activity {
         // channel, when that's 36-48 or 149-161).
         receive.setOnClickListener(v -> begin(Job.AIRDROP));
         airdropOpts = new EditText(this);
-        airdropOpts.setHint("extra AirDrop options (optional), e.g. --channel 44 or --no-roam");
+        airdropOpts.setHint("options for Receive AirDrop (optional), e.g. --no-roam or --data-vht off");
         airdropOpts.setTextSize(13);
         stop = new Button(this);
         stop.setText("Stop receiving");
         stop.setEnabled(false);
         stop.setOnClickListener(v -> stopReceiving());
+        hopLabel = new TextView(this);
+        hopLabel.setText("Hop test only (not used by Receive AirDrop):");
+        hopLabel.setTextSize(12);
         args = new EditText(this);
         args.setText(DEFAULT_ARGS);
         args.setTextSize(13);
@@ -131,6 +135,7 @@ public class MainActivity extends Activity {
         root.addView(receive);
         root.addView(stop);
         root.addView(airdropOpts);
+        root.addView(hopLabel);
         root.addView(args);
         root.addView(run);
         root.addView(runSpin);
