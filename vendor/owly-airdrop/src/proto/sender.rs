@@ -142,9 +142,17 @@ pub fn ask_request(config: &Config, transfer_id: &str, offer: &Offer) -> Vec<u8>
 }
 
 /// The `/Upload` head for a body of `len` bytes, or a chunked one when it is
-/// still being packed (UP-1a, UP-9, UP-10).
-pub fn upload_head(transfer_id: &str, compressor: Compressor, len: Option<u64>) -> Vec<u8> {
+/// still being packed (UP-1a, UP-9, UP-10). `total` is the size of the files
+/// before packing, the sum of the `FileSize`s the `/Ask` offered: a receiver
+/// may need it to show progress, since a chunked body has no length.
+pub fn upload_head(
+    transfer_id: &str,
+    compressor: Compressor,
+    len: Option<u64>,
+    total: u64,
+) -> Vec<u8> {
     let len = len.map(|n| n.to_string());
+    let total = total.to_string();
     let framing = match &len {
         Some(n) => ("Content-Length", n.as_str()),
         None => ("Transfer-Encoding", "chunked"),
@@ -153,7 +161,7 @@ pub fn upload_head(transfer_id: &str, compressor: Compressor, len: Option<u64>) 
         Path::Upload,
         &[
             ("TransferID", transfer_id),
-            ("TotalBytes", "0"),
+            ("TotalBytes", total.as_str()),
             ("Content-Type", compressor.content_type()),
             ("Connection", "keep-alive"),
             framing,
@@ -338,6 +346,7 @@ pub struct Transfer {
     transfer_id: String,
     is_url: bool,
     upload: Option<(Compressor, Option<u64>)>,
+    total_bytes: u64,
     reader: ResponseReader,
     actions: VecDeque<Action>,
 }
@@ -353,6 +362,10 @@ impl Transfer {
         upload: Option<(Compressor, Option<u64>)>,
     ) -> Self {
         let is_url = matches!(offer, Offer::Urls(_));
+        let total_bytes = match offer {
+            Offer::Files(files) => files.iter().filter_map(|f| f.size).sum(),
+            Offer::Urls(_) => 0,
+        };
         let actions = VecDeque::from([
             Action::Transmit(ask_request(config, transfer_id, offer)),
             Action::SetTimer(Some(config.ask_timeout)),
@@ -362,6 +375,7 @@ impl Transfer {
             transfer_id: transfer_id.into(),
             is_url,
             upload,
+            total_bytes,
             reader: ResponseReader::new(),
             actions,
         }
@@ -452,6 +466,7 @@ impl Transfer {
                         &self.transfer_id,
                         compressor,
                         len,
+                        self.total_bytes,
                     )));
                 }
             }
@@ -520,8 +535,8 @@ mod tests {
         for request in [
             discover_request(&config),
             ask_request(&config, "ID", &file_offer()),
-            upload_head("ID", Compressor::Gzip, Some(0)),
-            upload_head("ID", Compressor::DvZip, None),
+            upload_head("ID", Compressor::Gzip, Some(0), 0),
+            upload_head("ID", Compressor::DvZip, None, 5),
         ] {
             let (head, _) = http::parse_request(&request, &http::Limits::default())
                 .unwrap()
@@ -549,6 +564,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(head.headers.get("TransferID"), Some("ID"));
+        assert_eq!(head.headers.get("TotalBytes"), Some("5"));
         assert_eq!(head.body, BodyKind::Length(10));
         t.upload_sent();
         t.receive(&response(200, b""));

@@ -703,6 +703,17 @@ impl Connection {
             }
         };
         self.slots.upload = true;
+        // What a sender puts in the head (its `TotalBytes` above all) is what a
+        // sender of ours should copy for the receiver to show progress.
+        #[cfg(feature = "tokio")]
+        tracing::info!(
+            "/Upload head: {}",
+            head.headers
+                .iter()
+                .map(|(k, v)| format!("{k}: {v}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         // UP-3.
         if head.expect_continue {
             self.transmit(http::CONTINUE.to_vec());
