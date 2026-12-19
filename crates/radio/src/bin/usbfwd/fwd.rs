@@ -186,6 +186,10 @@ struct Stats {
     ba_rx: AtomicU64,
     ba_rx_holes: AtomicU64,
     bar_sent: AtomicU64,
+    /// 그 가운데 상대의 창이 우리 다음 순서 번호보다 2048 이상 뒤처져 두 단계로 옮긴 것.
+    bar_far: AtomicU64,
+    /// 오래 멈췄던 상대 수신 창이 움직였다고 적은 횟수.
+    ba_moved_logged: AtomicU64,
     /// 호스트의 데이터 프레임을 합쳐 만든 A-MSDU와 그 안의 MSDU 수.
     tx_amsdu: AtomicU64,
     tx_amsdu_msdus: AtomicU64,
@@ -593,6 +597,11 @@ impl Relay {
             p.window = (params >> 6) & 0x3ff;
             if p.up {
                 self.stats.ba_open.fetch_add(1, Relaxed);
+                // 새 세션의 창은 우리 ADDBA 요청의 번호에서 시작합니다: 지난 세션의 창은 잊습니다
+                // (ba 다음에 ba_view: stalled_windows와 같은 순서).
+                let mut mac = [0u8; 6];
+                mac.copy_from_slice(&f[10..16]);
+                self.ba_view.lock().unwrap().remove(&mac);
             }
             log!(
                 "Block Ack to {} {} (status {status}, window {}, A-MSDU {})",
@@ -902,6 +911,8 @@ impl Relay {
                 let mut ta = [0u8; 6];
                 ta.copy_from_slice(&f[10..16]);
                 let now = Instant::now();
+                // ba를 ba_view보다 먼저 잠급니다 (stalled_windows와 같은 순서).
+                let next = self.ba.lock().unwrap().0.iter().find(|p| p.used && p.mac == ta).map(|p| p.next_sn);
                 let mut views = self.ba_view.lock().unwrap();
                 let v = views.entry(ta).or_insert(BaView {
                     ssn,
@@ -911,6 +922,21 @@ impl Relay {
                     bar_at: None,
                 });
                 if v.ssn != ssn {
+                    // 오래 멈췄던 창: 그동안 우리 순서 번호가 얼마나 앞서 나갔는지 (2048 이상이면 상대는
+                    // 우리 새 프레임을 지난 것으로 보고 버립니다).
+                    let still = now - v.moved;
+                    if still >= Duration::from_millis(300)
+                        && let Some(next) = next
+                        && s.ba_moved_logged.fetch_add(1, Relaxed) < 20
+                    {
+                        log!(
+                            "{}'s receive window moved {} -> {ssn} after {} ms still; our next sequence {next}, {} ahead of where it stood",
+                            mac_str(&ta),
+                            v.ssn,
+                            still.as_millis(),
+                            next.wrapping_sub(v.ssn) & 0xfff
+                        );
+                    }
                     v.moved = now;
                     v.bar_at = None;
                 }
@@ -1218,13 +1244,14 @@ impl Relay {
         }
         if self.tx_ba {
             log!(
-                "tx A-MPDU-marked {} | Block Ack sessions opened {} closed {} | Block Acks in {} (gap in the bitmap {}) | Block Ack Requests out {}",
+                "tx A-MPDU-marked {} | Block Ack sessions opened {} closed {} | Block Acks in {} (gap in the bitmap {}) | Block Ack Requests out {} (far behind {})",
                 g(&s.tx_agg),
                 g(&s.ba_open),
                 g(&s.ba_closed),
                 g(&s.ba_rx),
                 g(&s.ba_rx_holes),
-                g(&s.bar_sent)
+                g(&s.bar_sent),
+                g(&s.bar_far)
             );
         }
         let mut ps = self.path.lock().unwrap();
@@ -1324,6 +1351,11 @@ impl Relay {
     /// 멈춥니다. 멈춤이란: 우리가 그 시작 너머의 프레임을 보내는 동안 상대가 우리 A-MPDU에 (30 ms
     /// 안의 Block Ack으로) 50 ms 동안 같은 창 시작으로 답하는 것. 그러면 구멍과 그 뒤에 상대가 이미
     /// 가진 프레임들 너머로 창을 옮기는 BAR를 보내고, 잃은 것은 TCP가 다시 보냅니다.
+    ///
+    /// 상대가 자리를 비운 동안 보낸 프레임이 2048개를 넘으면 우리 다음 순서 번호가 상대 창 시작의
+    /// 뒤쪽 절반에 들어가, 상대는 새 프레임을 지난 것으로 여겨 버립니다 (802.11 수신 재정렬). 그때는
+    /// 상대가 다시 들리면 (Block Ack 답이 없어도) BAR 두 개로 창을 우리 마지막 64개 앞까지 옮깁니다:
+    /// 한 번에 2048 미만씩이라야 상대가 받아들입니다. 첫 0.8.6 전송이 이렇게 5초 멈춘 것으로 보입니다.
     fn stalled_windows(&self) -> Vec<([u8; 6], u16)> {
         if !self.sw_bar {
             return Vec::new();
@@ -1352,6 +1384,28 @@ impl Relay {
                 let to = (v.ssn + 1 + run).min(v.ssn + ahead) & 0xfff;
                 v.bar_at = Some(now);
                 out.push((*mac, to));
+                continue;
+            }
+            let recent = now - v.last < Duration::from_secs(5);
+            if let Some((mid, to)) = far_bars(v.ssn, p.next_sn)
+                && sending
+                && recent
+                && now - v.moved > Duration::from_millis(50)
+                && again
+            {
+                let far = p.next_sn.wrapping_sub(v.ssn) & 0xfff;
+                let n = self.stats.bar_far.fetch_add(1, Relaxed);
+                if n < 5 || n.is_multiple_of(100) {
+                    log!(
+                        "{}'s receive window at {} is {far} behind our next sequence {}; Block Ack Requests to {mid}, then {to}",
+                        mac_str(mac),
+                        v.ssn,
+                        p.next_sn
+                    );
+                }
+                v.bar_at = Some(now);
+                out.push((*mac, mid));
+                out.push((*mac, to));
             }
         }
         out
@@ -1367,6 +1421,18 @@ fn ack_latency(relay: &Relay, into: &Mutex<Vec<u32>>) {
             v.push((d / 1000) as u32);
         }
     }
+}
+
+/// 상대 창 시작 `ssn`이 우리 다음 순서 번호 `next`보다 2048 이상 뒤처졌으면 (상대에게는 우리 새
+/// 프레임이 지난 것) 창을 우리 마지막 [WIN]개 앞까지 옮기는 BAR 두 개의 시작 번호. 수신 쪽은 창
+/// 시작보다 1..2048 앞인 BAR만 받아들이므로 반씩 갑니다.
+fn far_bars(ssn: u16, next: u16) -> Option<(u16, u16)> {
+    if next.wrapping_sub(ssn) & 0xfff < 2048 {
+        return None;
+    }
+    let to = next.wrapping_sub(WIN as u16) & 0xfff;
+    let d = to.wrapping_sub(ssn) & 0xfff;
+    Some(((ssn + d / 2) & 0xfff, to))
 }
 
 /// TID 0에 대한 압축 Block Ack Request (802.11 헤더, BAR 제어, 시작 순서 번호).
@@ -2225,3 +2291,38 @@ const TAKEN_EVERY: u64 = 16;
 const TAKEN_GAP: Duration = Duration::from_millis(1);
 /// Told at least this often.
 const TAKEN_AGAIN: Duration = Duration::from_millis(50);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 802.11 수신 재정렬이 BAR를 받는 규칙: 창 시작보다 1..2048 앞이면 그리로 옮김.
+    fn take_bar(win: u16, ssn: u16) -> u16 {
+        if (1..2048).contains(&(ssn.wrapping_sub(win) & 0xfff)) {
+            ssn
+        } else {
+            win
+        }
+    }
+
+    #[test]
+    fn far_behind_window_moves_to_our_last_frames_in_two_steps() {
+        for ssn in [0u16, 1, 100, 2047, 2048, 4000, 4095] {
+            for gap in [2048u16, 2400, 3000, 4000, 4095] {
+                let next = (ssn + gap) & 0xfff;
+                let (mid, to) = far_bars(ssn, next).unwrap();
+                let win = take_bar(take_bar(ssn, mid), to);
+                assert_eq!(win, to, "ssn {ssn} gap {gap}");
+                // 우리 다음 프레임은 상대 창 안 (앞쪽 절반).
+                assert_eq!(next.wrapping_sub(win) & 0xfff, WIN as u16);
+            }
+        }
+    }
+
+    #[test]
+    fn near_window_is_left_to_the_stall_check() {
+        assert_eq!(far_bars(10, 10), None);
+        assert_eq!(far_bars(10, 10 + 2047), None);
+        assert_eq!(far_bars(4000, 100), None);
+    }
+}
