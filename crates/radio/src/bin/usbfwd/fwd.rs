@@ -190,6 +190,10 @@ struct Stats {
     bar_far: AtomicU64,
     /// 오래 멈췄던 상대 수신 창이 움직였다고 적은 횟수.
     ba_moved_logged: AtomicU64,
+    /// 창 시작이 64보다 크게 뛰거나 뒤로 간 Block Ack을 적은 횟수.
+    ba_jump_logged: AtomicU64,
+    /// TID 0이 아닌 Block Ack (우리 데이터는 TID 0뿐이므로 창으로 보지 않음).
+    ba_rx_other_tid: AtomicU64,
     /// 호스트의 데이터 프레임을 합쳐 만든 A-MSDU와 그 안의 MSDU 수.
     tx_amsdu: AtomicU64,
     tx_amsdu_msdus: AtomicU64,
@@ -248,6 +252,19 @@ impl BaTable {
             return &mut self.0[i];
         }
         let i = self.0.iter().position(|p| !p.used).unwrap_or(0);
+        // 상대의 순서 번호가 0부터 다시 시작합니다: 쓰던 칸을 빼앗았다면 그 상대의 번호도.
+        static NEW_LOGGED: AtomicU64 = AtomicU64::new(0);
+        if NEW_LOGGED.fetch_add(1, Relaxed) < 20 {
+            log!(
+                "sequence numbers for {} start at 0 in slot {i}{}",
+                mac_str(&mac[..6]),
+                if self.0[i].used {
+                    format!(", taking it from {}", mac_str(&self.0[i].mac))
+                } else {
+                    String::new()
+                }
+            );
+        }
         self.0[i] = BaPeer {
             used: true,
             ..Default::default()
@@ -900,7 +917,11 @@ impl Relay {
         }
         if ty == 1 {
             // 우리에게 온 압축 Block Ack: 상대의 수신 창.
-            if to_us && f[0] == 0x94 && len >= 28 && u16::from_le_bytes([f[16], f[17]]) & 0x0004 != 0 {
+            let tid = f.get(17).map_or(0, |b| b >> 4);
+            if to_us && f[0] == 0x94 && len >= 28 && u16::from_le_bytes([f[16], f[17]]) & 0x0004 != 0 && tid != 0 {
+                s.ba_rx_other_tid.fetch_add(1, Relaxed);
+            }
+            if to_us && f[0] == 0x94 && len >= 28 && u16::from_le_bytes([f[16], f[17]]) & 0x0004 != 0 && tid == 0 {
                 let ssn = u16::from_le_bytes([f[18], f[19]]) >> 4;
                 let bitmap = u64::from_le_bytes(f[20..28].try_into().unwrap());
                 s.ba_rx.fetch_add(1, Relaxed);
@@ -921,6 +942,22 @@ impl Relay {
                     last: now,
                     bar_at: None,
                 });
+                if v.ssn != ssn
+                    && let Some(next) = next
+                {
+                    // 창 시작이 한 번에 64보다 크게 앞으로 뛰거나 뒤로 가는 것은 우리가 보낸 번호로는
+                    // 설명되지 않습니다: 그때 우리 다음 번호와 함께 적습니다.
+                    let step = ssn.wrapping_sub(v.ssn) & 0xfff;
+                    if (step > WIN as u16 || step >= 2048) && s.ba_jump_logged.fetch_add(1, Relaxed) < 30 {
+                        let (dir, by) = if step < 2048 { ("ahead", step) } else { ("back", 4096 - step) };
+                        log!(
+                            "{}'s receive window jumped {dir} {by}: {} -> {ssn} (bitmap {bitmap:016x}); our next sequence {next}, window start {} behind it",
+                            mac_str(&ta),
+                            v.ssn,
+                            next.wrapping_sub(ssn) & 0xfff
+                        );
+                    }
+                }
                 if v.ssn != ssn {
                     // 오래 멈췄던 창: 그동안 우리 순서 번호가 얼마나 앞서 나갔는지 (2048 이상이면 상대는
                     // 우리 새 프레임을 지난 것으로 보고 버립니다).
@@ -1244,12 +1281,13 @@ impl Relay {
         }
         if self.tx_ba {
             log!(
-                "tx A-MPDU-marked {} | Block Ack sessions opened {} closed {} | Block Acks in {} (gap in the bitmap {}) | Block Ack Requests out {} (far behind {})",
+                "tx A-MPDU-marked {} | Block Ack sessions opened {} closed {} | Block Acks in {} (gap in the bitmap {}, other TID {}) | Block Ack Requests out {} (far behind {})",
                 g(&s.tx_agg),
                 g(&s.ba_open),
                 g(&s.ba_closed),
                 g(&s.ba_rx),
                 g(&s.ba_rx_holes),
+                g(&s.ba_rx_other_tid),
                 g(&s.bar_sent),
                 g(&s.bar_far)
             );
