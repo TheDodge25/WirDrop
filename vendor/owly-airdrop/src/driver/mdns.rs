@@ -14,6 +14,9 @@ use crate::proto::mdns::{
     self, Announcer, Browser, Burst, MDNS_GROUP, MDNS_PORT, Message, Service,
 };
 
+/// How many questions from peers a registration logs.
+const QUERIES_LOGGED: usize = 60;
+
 /// DNS-SD on the interface with this scope ID.
 #[derive(Debug, Clone)]
 pub struct Mdns {
@@ -111,6 +114,7 @@ impl Mdns {
         // Who asked for us lately, to log each asker once a minute: a phone that never gets as
         // far as /Discover shows here whether it found this receiver at all.
         let mut askers: std::collections::HashMap<Ipv6Addr, Instant> = std::collections::HashMap::new();
+        let mut logged = 0;
         loop {
             let next = announcer.next_timer();
             let wait = next.map(|at| at.saturating_duration_since(Instant::now()));
@@ -125,7 +129,25 @@ impl Mdns {
                     let Ok((n, from)) = received else { continue };
                     let Some(from) = self.on_this_link(from) else { continue };
                     let Ok(query) = Message::decode(&buf[..n]) else { continue };
-                    let Some(reply) = service.answer(&query, from.port() != MDNS_PORT) else { continue };
+                    let reply = service.answer(&query, from.port() != MDNS_PORT);
+                    // Every question a peer asks, answered or not (the first few): an iPad that
+                    // shows "Waiting" and never connects may be asking for something we don't answer.
+                    if !query.response && !query.questions.is_empty() && logged < QUERIES_LOGGED {
+                        logged += 1;
+                        let questions: Vec<String> = query
+                            .questions
+                            .iter()
+                            .map(|q| format!("{} type {}{}", q.name, q.qtype, if q.unicast { " QU" } else { "" }))
+                            .collect();
+                        tracing::info!(
+                            "mDNS: {} asks {} ({} known answers): {}",
+                            from.ip(),
+                            questions.join(", "),
+                            query.answers.len(),
+                            if reply.is_some() { "answered" } else { "not ours" }
+                        );
+                    }
+                    let Some(reply) = reply else { continue };
                     let now = Instant::now();
                     if askers.get(from.ip()).is_none_or(|t| now.duration_since(*t).as_secs() >= 60) {
                         askers.insert(*from.ip(), now);

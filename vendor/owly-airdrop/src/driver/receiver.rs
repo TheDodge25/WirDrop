@@ -27,6 +27,8 @@ use crate::proto::receiver::{Answer, Config, Connection, Event};
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A connection with no traffic for this long, and no prompt up, is closed.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a closed connection waits for the sender to close its side.
+const CLOSE_LINGER: Duration = Duration::from_secs(2);
 /// Most connections from one address at a time.
 const MAX_PER_PEER: usize = 4;
 /// An upload must bring at least this much in every `RATE_WINDOW`, about
@@ -500,6 +502,20 @@ impl Task {
                             let _ = self.events.try_send(ReceiverEvent::Withdrawn { id });
                         }
                         let _ = tls.shutdown().await;
+                        // Read on until the sender closes too: its TLS close_notify comes after our
+                        // close, and dropping the socket before it lands answers it with a TCP
+                        // reset, which an iPad got after every upload.
+                        if !eof {
+                            let drained = timeout(CLOSE_LINGER, async {
+                                while matches!(tls.read(&mut buf).await, Ok(n) if n > 0) {}
+                            })
+                            .await;
+                            tracing::debug!(
+                                peer = %self.peer,
+                                "closed; the sender {}",
+                                if drained.is_ok() { "closed too" } else { "kept its side open" }
+                            );
+                        }
                         return Ok(());
                     }
                 }
