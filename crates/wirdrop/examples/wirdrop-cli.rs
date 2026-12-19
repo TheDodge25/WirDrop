@@ -20,7 +20,7 @@
 //! 옵션: --name NAME (기본: 컴퓨터 이름), --usbfwd PATH, --wintun PATH, --state DIR, --apple-id
 //! DIR|none, --channel N, --no-tx-ampdu (상대에게 Block Ack 세션과 A-MPDU 안 씀), --rx-stbc (STBC
 //! 수신 알림), --beamformee (상대가 우리 쪽으로 빔포밍), --data-vht NSS/MCS|off (유니캐스트 데이터
-//! 속도, 기본 1/7; off는 54 Mbit/s 레거시), --stop-file PATH (이 파일이 생기면 멈춤).
+//! 속도, 기본 1/5; off는 54 Mbit/s 레거시), --stop-file PATH (이 파일이 생기면 멈춤).
 use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -31,8 +31,8 @@ use wirdrop::FirewallRules;
 use wirdrop::airdrop::{self, Offer, Payload, ReceiverEvent, SendEvent};
 use wirdrop::{Discovered, Discovery, Identity, Link, LinkConfig, Profile, State};
 
-/// The unicast data rate without --data-vht (NSS/MCS): one stream, 64-QAM 5/6, across the whole
-/// channel (292.5 Mbit/s at 80 MHz), with usbfwd's slower steps for peers heard weakly.
+/// The unicast data rate without --data-vht (NSS/MCS): one stream, 64-QAM 2/3, across the whole
+/// channel (234 Mbit/s at 80 MHz), with usbfwd's slower steps for peers heard weakly.
 ///
 /// At 1/2 (87.8 Mbit/s) the phone sent about 7 MB/s with every A-MPDU acknowledged and the air the
 /// limit (phone27, phone28 logs). At 2/5 (two streams, 468 Mbit/s) the same video went in 12.8 to
@@ -40,8 +40,10 @@ use wirdrop::{Discovered, Discovery, Identity, Link, LinkConfig, Profile, State}
 /// schedule, acknowledged none of the first 127 A-MPDU frames and failed 20 single frames, while
 /// at 1/2 no frame failed in three runs (phone29, phone30). At 1/5 (one stream, 234 Mbit/s) all
 /// three sends went through, the first after a pause included, at about 18 MB/s once flowing
-/// (phone31). An idle receiver may listen on one chain, which a one-stream rate still reaches.
-const DATA_VHT: &str = "1/7";
+/// (phone31). At 1/7 (64-QAM 5/6, 292.5 Mbit/s) both sends stalled at 0% with 103 of 249 and 68
+/// of 286 A-MPDUs failed at the same signal strength (phone32). An idle receiver may listen on one
+/// chain, which a one-stream rate still reaches.
+const DATA_VHT: &str = "1/5";
 
 struct Args {
     cmd: String,
