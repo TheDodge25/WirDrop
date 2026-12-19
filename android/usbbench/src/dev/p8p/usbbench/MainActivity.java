@@ -68,8 +68,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *   (libusbfwd.so), the adapter's driver, which takes the adapter's usbfs fd from its stdin.
  *   Requests are accepted automatically; files go to Android/data/dev.p8p.usbbench/files/AirDrop/.
  * - Send: files picked here or shared to this app from any other (Android's share menu) go to the
- *   first AirDrop receiver found, or the one named with --to NAME. While it looks, this app sends
- *   the AirDrop BLE advert that wakes nearby Apple devices (the engine has no Bluetooth here).
+ *   AirDrop receiver tapped in the list of those found (the engine's --pick-file), or to the one
+ *   named with --to NAME in the options box. While it looks, this app sends the AirDrop BLE advert
+ *   that wakes nearby Apple devices (the engine has no Bluetooth here).
  *
  * Android gives an app a usbfs file descriptor for a device once the user allows access. A child
  * process doesn't inherit an app's descriptors (ProcessBuilder closes all but 0-2), so the fd is
@@ -100,6 +101,11 @@ public class MainActivity extends Activity {
     private EditText airdropOpts;
     private Button stop;
     private Button send;
+    /** The receivers the engine has found, one button each, while a send waits for a pick. */
+    private LinearLayout receivers;
+    private TextView receiversLabel;
+    /** The receivers' buttons by the engine's ID for them (UI thread only). */
+    private final java.util.Map<String, Button> receiverButtons = new java.util.LinkedHashMap<>();
     /** The files of the next or current send, open: the engine takes them from us (handOver). */
     private final List<Outgoing> outgoing = new ArrayList<>();
     /** Lines in the log on screen, which keeps the last LOG_LINES (the file keeps them all). */
@@ -160,6 +166,12 @@ public class MainActivity extends Activity {
         stop.setText("Stop");
         stop.setEnabled(false);
         stop.setOnClickListener(v -> stopReceiving());
+        receivers = new LinearLayout(this);
+        receivers.setOrientation(LinearLayout.VERTICAL);
+        receivers.setVisibility(android.view.View.GONE);
+        receiversLabel = new TextView(this);
+        receiversLabel.setTextSize(14);
+        receivers.addView(receiversLabel);
         hopLabel = new TextView(this);
         hopLabel.setText("Hop test only (not used by Receive AirDrop):");
         hopLabel.setTextSize(12);
@@ -181,6 +193,7 @@ public class MainActivity extends Activity {
         root.addView(receive);
         root.addView(send);
         root.addView(stop);
+        root.addView(receivers);
         root.addView(airdropOpts);
         root.addView(hopLabel);
         root.addView(args);
@@ -505,6 +518,72 @@ public class MainActivity extends Activity {
         return new File(getCacheDir(), "airdrop.stop");
     }
 
+    /** Where a tapped receiver's ID goes for the engine (its --pick-file). */
+    private File pickFile() {
+        return new File(getCacheDir(), "airdrop.pick");
+    }
+
+    /** True when the options name the receiver (--to), so the engine doesn't wait for a pick. */
+    private boolean picking() {
+        return !splitOptions(airdropOpts.getText().toString()).contains("--to");
+    }
+
+    /** Shows the list, empty, while the engine looks. */
+    private void showReceivers() {
+        clearReceivers();
+        receiversLabel.setText("Looking for Apple devices... tap one to send to it.");
+        receivers.setVisibility(android.view.View.VISIBLE);
+    }
+
+    private void clearReceivers() {
+        for (Button b : receiverButtons.values()) receivers.removeView(b);
+        receiverButtons.clear();
+        receivers.setVisibility(android.view.View.GONE);
+    }
+
+    /** A "receiver" line from the engine: ID, name, model, verified, tab-separated. */
+    private void addReceiver(String[] f) {
+        if (f.length < 3 || receivers.getVisibility() != android.view.View.VISIBLE) return;
+        String id = f[1], name = f[2], model = f.length > 3 ? f[3] : "";
+        Button b = receiverButtons.get(id);
+        if (b == null) {
+            b = new Button(this);
+            b.setAllCaps(false);
+            receiverButtons.put(id, b);
+            receivers.addView(b);
+            b.setOnClickListener(v -> pickReceiver(id, name));
+        }
+        b.setText(model.isEmpty() ? name : name + "  (" + model + ")");
+    }
+
+    private void removeReceiver(String id) {
+        Button b = receiverButtons.remove(id);
+        if (b != null) receivers.removeView(b);
+    }
+
+    /** Hands the engine the tapped receiver: written whole, then renamed into place. */
+    private void pickReceiver(String id, String name) {
+        File tmp = new File(getCacheDir(), "airdrop.pick.tmp");
+        try (FileWriter w = new FileWriter(tmp)) {
+            w.write(id + "\n");
+        } catch (java.io.IOException e) {
+            say("error: " + e);
+            return;
+        }
+        if (!tmp.renameTo(pickFile())) {
+            say("Couldn't pass the choice to the engine.");
+            return;
+        }
+        for (Button b : receiverButtons.values()) b.setEnabled(false);
+        receiversLabel.setText("Sending to " + name + "...");
+    }
+
+    /** The engine couldn't use the pick (that device left): let another be tapped. */
+    private void pickAgain() {
+        for (Button b : receiverButtons.values()) b.setEnabled(true);
+        receiversLabel.setText("That device is gone. Tap another one.");
+    }
+
     private void stopReceiving() {
         if (running && (job == Job.AIRDROP || job == Job.SEND)) {
             try {
@@ -546,7 +625,9 @@ public class MainActivity extends Activity {
         List<String> cmd = new ArrayList<>();
         if (job == Job.SEND) {
             cmd.addAll(Arrays.asList(lib + "/libwirdrop.so", "send", "--files-socket", filesSocket));
-            cmd.addAll(Arrays.asList("--fd-stdin", "--wake-external", "--wait", "90",
+            // Picking from the list takes the person time: look for up to 5 minutes then.
+            if (picking()) cmd.addAll(Arrays.asList("--pick-file", pickFile().getAbsolutePath()));
+            cmd.addAll(Arrays.asList("--fd-stdin", "--wake-external", "--wait", picking() ? "300" : "90",
                     "--usbfwd", lib + "/libusbfwd.so",
                     "--state", new File(getFilesDir(), "state").getAbsolutePath(),
                     "--save", new File(getExternalFilesDir(null), "AirDrop").getAbsolutePath(),
@@ -642,6 +723,11 @@ public class MainActivity extends Activity {
             LocalServerSocket sv = server;
             new Thread(() -> handOver(sv, files, handOverEnded), "handoff").start();
         }
+        boolean listing = sending && picking();
+        if (sending) {
+            pickFile().delete();
+            if (listing) ui.post(this::showReceivers);
+        }
         if (airdrop) {
             stopFile().delete();
             ui.post(() -> getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON));
@@ -680,6 +766,17 @@ public class MainActivity extends Activity {
                 while ((line = r.readLine()) != null) {
                     w.write(line + "\n");
                     w.flush();
+                    if (listing && line.startsWith("receiver\t")) {
+                        String[] f = line.split("\t", -1);
+                        ui.post(() -> addReceiver(f));
+                        continue;
+                    }
+                    if (listing && line.startsWith("receiver-lost\t")) {
+                        String id = line.substring("receiver-lost\t".length());
+                        ui.post(() -> removeReceiver(id));
+                        continue;
+                    }
+                    if (listing && line.startsWith("that receiver is no longer there")) ui.post(this::pickAgain);
                     // Packet traces go to the file only: on screen they slowed it down.
                     if (!line.contains(" DEBUG ")) say(line);
                 }
@@ -702,6 +799,7 @@ public class MainActivity extends Activity {
                 }
             }
             if (sending) ui.post(this::stopWake);
+            if (sending) ui.post(this::clearReceivers);
             if (airdrop) ui.post(() -> getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON));
             setRunning(false);
         }

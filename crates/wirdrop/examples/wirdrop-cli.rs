@@ -7,9 +7,13 @@
 //! (stdin is the adapter then, not a terminal).
 //!
 //!     wirdrop-cli receive [--save DIR] [--accept-all]
-//!     wirdrop-cli send FILE... [--to NAME] [--wait SECS] [--wake-external]
+//!     wirdrop-cli send FILE... [--to NAME | --pick-file PATH] [--wait SECS] [--wake-external]
 //!     wirdrop-cli send --files-socket NAME ...
 //!
+//! --pick-file PATH: don't send to the first receiver found. List each one as it is found, as a
+//! line `receiver<TAB>ID<TAB>NAME<TAB>MODEL<TAB>VERIFIED` (`receiver-lost<TAB>ID` when it leaves),
+//! and send to the one whose ID the app writes into PATH (written whole, then renamed into place).
+//! The wait (--wait) still ends the search if nothing is picked by then.
 //! --files-socket NAME (Android, Linux): the app hands us the files to send already open, on the
 //! abstract Unix socket NAME (see wirdrop::handoff), instead of copying them to paths first.
 //! --wake-external: the app sends the AirDrop BLE wake advert itself (Android has no BLE here).
@@ -59,6 +63,8 @@ struct Args {
     save: PathBuf,
     accept_all: bool,
     to: Option<String>,
+    /// The app picks the receiver: its ID appears in this file (see the module docs).
+    pick_file: Option<PathBuf>,
     wait: u64,
     stop_file: Option<PathBuf>,
     /// usbfwd takes the adapter's usbfs fd from our stdin (Android).
@@ -103,6 +109,7 @@ fn parse() -> io::Result<Args> {
             .unwrap_or_default(),
         accept_all: false,
         to: None,
+        pick_file: None,
         wait: 60,
         stop_file: None,
         fd_stdin: false,
@@ -131,6 +138,7 @@ fn parse() -> io::Result<Args> {
             "--save" => a.save = value()?.into(),
             "--accept-all" => a.accept_all = true,
             "--to" => a.to = Some(value()?),
+            "--pick-file" => a.pick_file = Some(value()?.into()),
             "--wait" => a.wait = value()?.parse().map_err(|_| bad("--wait SECS"))?,
             "--stop-file" => a.stop_file = Some(value()?.into()),
             "--fd-stdin" => a.fd_stdin = true,
@@ -163,7 +171,7 @@ fn parse() -> io::Result<Args> {
         "send" if !a.files.is_empty() || a.files_socket.is_some() => {}
         _ => {
             return Err(bad(
-                "usage: wirdrop-cli receive [--save DIR] [--accept-all] | wirdrop-cli send FILE... [--to NAME]",
+                "usage: wirdrop-cli receive [--save DIR] [--accept-all] | wirdrop-cli send FILE... [--to NAME | --pick-file PATH]",
             ));
         }
     }
@@ -247,6 +255,31 @@ const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 
 fn stop_requested(args: &Args) -> bool {
     args.stop_file.as_deref().is_some_and(|p| p.exists())
+}
+
+/// The ID the app wrote into --pick-file, once it is there; the file is removed, so a pick that
+/// names a receiver gone by then can be followed by another.
+fn picked(args: &Args) -> Option<String> {
+    let p = args.pick_file.as_deref()?;
+    let id = std::fs::read_to_string(p).ok()?;
+    let _ = std::fs::remove_file(p);
+    Some(id.trim().to_string())
+}
+
+/// Tabs and line breaks out, so each field stays one field of one line.
+fn one_line(s: &str) -> String {
+    s.replace(['\t', '\r', '\n'], " ")
+}
+
+/// A receiver for the app to list: `receiver`, ID (its mDNS instance), name, model, verified.
+fn receiver_line(t: &airdrop::Target) -> String {
+    format!(
+        "receiver\t{}\t{}\t{}\t{}",
+        one_line(&t.service.instance),
+        one_line(&t.name),
+        one_line(t.model.as_deref().unwrap_or("")),
+        t.verified
+    )
 }
 
 fn offer_summary(offer: &Offer) -> (String, u64) {
@@ -365,16 +398,33 @@ async fn send(args: &Args, open: Option<OpenFiles>, link: &mut Link, identity: &
     discovery.knock_peers(link.peers());
     println!("looking for receivers ({} s)", args.wait);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(args.wait);
+    // With --pick-file, the receivers found so far, by mDNS instance, for the app to pick from.
+    let mut found: Vec<airdrop::Target> = Vec::new();
+    if let Some(p) = &args.pick_file {
+        let _ = std::fs::remove_file(p);
+    }
     let target = loop {
         tokio::select! {
             event = discovery.next() => match event {
                 Some(Discovered::Found(t)) => {
                     println!("found {} ({:?}, verified: {}) at {}", t.name, t.model, t.verified, t.addr);
-                    if args.to.as_ref().is_none_or(|n| t.name.eq_ignore_ascii_case(n)) {
+                    if args.pick_file.is_some() {
+                        println!("{}", receiver_line(&t));
+                        found.retain(|f| f.service.instance != t.service.instance);
+                        found.push(t.clone());
+                    }
+                    let auto = args.to.as_ref().map_or(args.pick_file.is_none(), |n| t.name.eq_ignore_ascii_case(n));
+                    if auto {
                         break t;
                     }
                 }
-                Some(Discovered::Lost(instance)) => println!("lost {instance}"),
+                Some(Discovered::Lost(instance)) => {
+                    println!("lost {instance}");
+                    if args.pick_file.is_some() && found.iter().any(|f| f.service.instance == instance) {
+                        found.retain(|f| f.service.instance != instance);
+                        println!("receiver-lost\t{}", one_line(&instance));
+                    }
+                }
                 None => return Err(io::Error::other("browsing stopped")),
             },
             _ = tokio::time::sleep_until(deadline) => {
@@ -383,6 +433,15 @@ async fn send(args: &Args, open: Option<OpenFiles>, link: &mut Link, identity: &
             _ = tokio::time::sleep(Duration::from_millis(500)) => {
                 if stop_requested(args) { return Ok(()); }
                 if let Some(why) = link.check() { return Err(io::Error::other(why)); }
+                if let Some(id) = picked(args) {
+                    match found.iter().find(|f| one_line(&f.service.instance) == id) {
+                        Some(t) => {
+                            println!("sending to {}", t.name);
+                            break t.clone();
+                        }
+                        None => println!("that receiver is no longer there; pick another"),
+                    }
+                }
             }
         }
     };
